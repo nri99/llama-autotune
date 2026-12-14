@@ -1,11 +1,14 @@
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::{CandidateConfig, FlashAttn, KvCacheType, LoadMode};
 use crate::gguf::GgufInfo;
-use crate::hardware::HardwareInfo;
+use crate::hardware::{
+    check_ram_sufficiency, estimate_required_ram_mib, query_available_ram_mib, HardwareInfo,
+};
 use crate::scoring::{compute_score, Metrics, ScoreMode};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -14,6 +17,7 @@ pub enum FailureKind {
     OutOfMemory,
     VramMarginExceeded,
     VramSpill,
+    InsufficientRam,
     ProcessCrashed,
     Timeout,
     HttpError,
@@ -63,6 +67,18 @@ pub struct SearchOptions {
     pub deadline: Option<Instant>,
     /// Optional minimum user idle minutes (and external GPU <= 20%) checked before each trial.
     pub require_idle_mins: Option<u64>,
+    /// Optional busy-file JSON path checked before each trial.
+    pub busy_file: Option<PathBuf>,
+    /// Whether to check for competing llama-server/magnitude processes before each trial.
+    pub check_competing_procs: bool,
+    /// Minimum free physical RAM (MiB) to keep available (default: 4096).
+    pub min_free_ram_mib: u64,
+    /// Total model size on disk in bytes (summing all parts for multi-part GGUFs).
+    pub total_model_bytes: u64,
+    /// Whether to enforce live OS RAM checks before each trial (set false in unit tests unless using `fake_available_ram_mib`).
+    pub check_live_ram: bool,
+    /// Optional fake available RAM (MiB) for deterministic unit tests.
+    pub fake_available_ram_mib: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,6 +266,8 @@ pub fn run_search<M: Measurer>(
         verification: None,
         stop_reason: None,
         avg_trial_secs: 90,
+        model_layers: model.block_count,
+        usable_vram_mib: usable_vram,
     };
 
     // Seeded hill-climb mode: always measure the user's seed first, explore neighbours around
@@ -932,11 +950,24 @@ struct SearchState<'a, M: Measurer> {
     verification: Option<FinalistVerification>,
     stop_reason: Option<String>,
     avg_trial_secs: u64,
+    model_layers: u32,
+    usable_vram_mib: u64,
 }
 
 impl<'a, M: Measurer> SearchState<'a, M> {
     fn elapsed(&self) -> Duration {
         self.start.elapsed()
+    }
+
+    fn current_available_ram_mib(&self) -> Option<u64> {
+        if let Some(fake) = self.opts.fake_available_ram_mib {
+            return Some(fake);
+        }
+        if self.opts.check_live_ram {
+            query_available_ram_mib()
+        } else {
+            None
+        }
     }
 
     fn out_of_budget(&mut self) -> bool {
@@ -971,6 +1002,38 @@ impl<'a, M: Measurer> SearchState<'a, M> {
                 self.stop_reason = Some(reason);
             }
             return true;
+        }
+        if let Some(ref bf) = self.opts.busy_file {
+            if let Some(reason) = crate::sweep::check_busy_file(bf) {
+                self.budget_exhausted = true;
+                if self.stop_reason.is_none() {
+                    self.stop_reason = Some(reason);
+                }
+                return true;
+            }
+        }
+        if self.opts.check_competing_procs {
+            if let Some(reason) = crate::sweep::check_competing_processes() {
+                self.budget_exhausted = true;
+                if self.stop_reason.is_none() {
+                    self.stop_reason = Some(reason);
+                }
+                return true;
+            }
+        }
+        if self.opts.min_free_ram_mib > 0 {
+            if let Some(avail_mib) = self.current_available_ram_mib() {
+                if avail_mib < self.opts.min_free_ram_mib {
+                    self.budget_exhausted = true;
+                    if self.stop_reason.is_none() {
+                        self.stop_reason = Some(format!(
+                            "available RAM fell below margin ({avail_mib} MiB < {} MiB)",
+                            self.opts.min_free_ram_mib
+                        ));
+                    }
+                    return true;
+                }
+            }
         }
         if self.start.elapsed() >= self.opts.budget {
             self.budget_exhausted = true;
@@ -1009,7 +1072,7 @@ impl<'a, M: Measurer> SearchState<'a, M> {
                 ok: false,
             };
         }
-        if self.out_of_budget() && !self.trials.is_empty() {
+        if self.out_of_budget() {
             return TrialOutcome {
                 score: None,
                 ok: false,
@@ -1020,6 +1083,41 @@ impl<'a, M: Measurer> SearchState<'a, M> {
         let trial_index = self.trials.len() + 1;
         if self.opts.verbose {
             eprintln!("[trial {trial_index} | {stage}] {}", config.short_summary());
+        }
+
+        // Pre-flight RAM check for this specific candidate before spawning llama-server
+        if let Some(avail_ram) = self.current_available_ram_mib() {
+            let req_ram = estimate_required_ram_mib(
+                self.opts.total_model_bytes,
+                self.model_layers,
+                config.n_cpu_moe,
+                self.usable_vram_mib,
+                config.ctx_size,
+                self.opts.min_free_ram_mib,
+            );
+            if let Err(msg) = check_ram_sufficiency(avail_ram, req_ram, self.opts.min_free_ram_mib)
+            {
+                let failure = MeasurementFailure {
+                    kind: FailureKind::InsufficientRam,
+                    message: msg,
+                    elapsed_secs: 0.0,
+                };
+                if self.opts.verbose {
+                    eprintln!("  -> SKIPPED ({:?}): {}", failure.kind, failure.message);
+                }
+                self.trials.push(TrialResult {
+                    trial_index,
+                    stage: stage.to_string(),
+                    config,
+                    metrics: None,
+                    score: None,
+                    failure: Some(failure),
+                });
+                return TrialOutcome {
+                    score: None,
+                    ok: false,
+                };
+            }
         }
 
         match self.measurer.measure(&config) {
@@ -1335,6 +1433,12 @@ mod tests {
             finalist_repeats: 1,
             deadline: None,
             require_idle_mins: None,
+            busy_file: None,
+            check_competing_procs: false,
+            min_free_ram_mib: 0,
+            total_model_bytes: 0,
+            check_live_ram: false,
+            fake_available_ram_mib: None,
         };
 
         let outcome = run_search(&mut measurer, &model, &hw, &opts);
@@ -1445,6 +1549,12 @@ mod tests {
             finalist_repeats: 1,
             deadline: None,
             require_idle_mins: None,
+            busy_file: None,
+            check_competing_procs: false,
+            min_free_ram_mib: 0,
+            total_model_bytes: 0,
+            check_live_ram: false,
+            fake_available_ram_mib: None,
         };
 
         let outcome = run_search(&mut measurer, &dense_model, &hw, &opts);
@@ -1502,6 +1612,12 @@ mod tests {
             finalist_repeats: 3,
             deadline: None,
             require_idle_mins: None,
+            busy_file: None,
+            check_competing_procs: false,
+            min_free_ram_mib: 0,
+            total_model_bytes: 0,
+            check_live_ram: false,
+            fake_available_ram_mib: None,
         };
 
         let outcome = run_search(&mut measurer, &fake_moe_model_13gb(), &fake_hw_8gb(), &opts);
@@ -1571,6 +1687,12 @@ mod tests {
             finalist_repeats: 3,
             deadline: None,
             require_idle_mins: None,
+            busy_file: None,
+            check_competing_procs: false,
+            min_free_ram_mib: 0,
+            total_model_bytes: 0,
+            check_live_ram: false,
+            fake_available_ram_mib: None,
         };
 
         let outcome = run_search(&mut measurer, &fake_moe_model_13gb(), &fake_hw_8gb(), &opts);
@@ -1637,6 +1759,12 @@ mod tests {
             finalist_repeats: 3,
             deadline: None,
             require_idle_mins: None,
+            busy_file: None,
+            check_competing_procs: false,
+            min_free_ram_mib: 0,
+            total_model_bytes: 0,
+            check_live_ram: false,
+            fake_available_ram_mib: None,
         };
 
         let outcome = run_search(&mut measurer, &fake_moe_model_13gb(), &fake_hw_8gb(), &opts);
@@ -1735,6 +1863,12 @@ mod tests {
             finalist_repeats: 3,
             deadline: None,
             require_idle_mins: None,
+            busy_file: None,
+            check_competing_procs: false,
+            min_free_ram_mib: 0,
+            total_model_bytes: 0,
+            check_live_ram: false,
+            fake_available_ram_mib: None,
         };
 
         let outcome = run_search(&mut measurer, &fake_moe_model_13gb(), &fake_hw_8gb(), &opts);
@@ -1745,5 +1879,93 @@ mod tests {
         assert_eq!(winner.config.n_cpu_moe, Some(33));
         assert_eq!(winner.config.moe_cache_mib, Some(2048));
         assert!(ver.verdict.contains("non-overlapping ranges"));
+    }
+
+    #[test]
+    fn low_ram_skips_candidates_without_spawning_measurer() {
+        struct PanicMeasurer;
+        impl Measurer for PanicMeasurer {
+            fn measure(&mut self, _cfg: &CandidateConfig) -> Result<Metrics, MeasurementFailure> {
+                panic!("measurer must never be called when RAM is insufficient");
+            }
+        }
+
+        let seed = CandidateConfig::from_seed_args(
+            "--n-cpu-moe 36 --moe-cache-mib 2560 --load-mode none -fa on --spec-type ngram-mod -b 4096 -ub 2048",
+            32768,
+            true,
+        )
+        .unwrap();
+        let model = fake_moe_model_13gb();
+        // Required RAM for 35B MoE at ncmoe=36, ctx=32768, margin=4096 is 15098 MiB.
+        // Give fake_available_ram_mib = 12000 MiB (above 4096 margin, below 15098 needed).
+        let opts = SearchOptions {
+            ctx_size: 32768,
+            score_mode: ScoreMode::Agent,
+            budget: Duration::from_secs(60),
+            vram_margin_mib: 600,
+            verbose: false,
+            seed: Some(seed),
+            finalist_repeats: 3,
+            deadline: None,
+            require_idle_mins: None,
+            busy_file: None,
+            check_competing_procs: false,
+            min_free_ram_mib: 4096,
+            total_model_bytes: model.file_size_bytes,
+            check_live_ram: false,
+            fake_available_ram_mib: Some(12_000),
+        };
+
+        let mut measurer = PanicMeasurer;
+        let outcome = run_search(&mut measurer, &model, &fake_hw_8gb(), &opts);
+        assert!(outcome.winner().is_none());
+        assert_eq!(outcome.trials.len(), 1);
+        assert!(matches!(
+            &outcome.trials[0].failure,
+            Some(f) if f.kind == FailureKind::InsufficientRam
+        ));
+    }
+
+    #[test]
+    fn available_ram_below_margin_stops_search_immediately() {
+        struct PanicMeasurer;
+        impl Measurer for PanicMeasurer {
+            fn measure(&mut self, _cfg: &CandidateConfig) -> Result<Metrics, MeasurementFailure> {
+                panic!("measurer must never be called when available RAM < margin");
+            }
+        }
+
+        let seed =
+            CandidateConfig::from_seed_args("--n-cpu-moe 36 --moe-cache-mib 2560", 32768, true)
+                .unwrap();
+        let model = fake_moe_model_13gb();
+        let opts = SearchOptions {
+            ctx_size: 32768,
+            score_mode: ScoreMode::Agent,
+            budget: Duration::from_secs(60),
+            vram_margin_mib: 600,
+            verbose: false,
+            seed: Some(seed),
+            finalist_repeats: 3,
+            deadline: None,
+            require_idle_mins: None,
+            busy_file: None,
+            check_competing_procs: false,
+            min_free_ram_mib: 4096,
+            total_model_bytes: model.file_size_bytes,
+            check_live_ram: false,
+            fake_available_ram_mib: Some(2_500),
+        };
+
+        let mut measurer = PanicMeasurer;
+        let outcome = run_search(&mut measurer, &model, &fake_hw_8gb(), &opts);
+        assert!(outcome.winner().is_none());
+        assert!(outcome.trials.is_empty());
+        assert!(outcome
+            .stop_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("available RAM fell below margin"));
     }
 }

@@ -126,9 +126,12 @@ Each candidate is scored using a scale-invariant weighted geometric mean of `gen
 
 ## Safety Notes
 
-- **VRAM safety margin**: By default, `llama-autotune` reserves `1024 MiB` (1 GiB) of free VRAM and rejects configurations that drop below that margin after loading.
+- **Free RAM pre-flight & between-candidate guard**: Before loading any model (and between every candidate), `llama-autotune` estimates the RAM needed (`model weights in RAM + host KV/compute buffers + --min-free-ram-mib`, default `4096 MiB`) against live available physical memory (`GlobalMemoryStatusEx` on Windows, `/proc/meminfo` `MemAvailable` on Linux). If RAM is insufficient, the model/candidate is skipped cleanly without launching `llama-server`.
+- **VRAM safety margin**: By default, `llama-autotune` reserves `1024 MiB` (1 GiB) of free VRAM and rejects configurations that drop below that margin or trigger WDDM VRAM spill after loading.
+- **File & binary pre-flight**: Verifies the GGUF model is readable and `llama-server --version` succeeds before launching any trial.
 - **OOM & crash resilience**: Out-of-memory errors, VRAM-margin violations, timeouts, and server crashes are recorded as failed candidates and never abort the search.
-- **Process cleanup**: Every spawned `llama-server` process is guarded and terminated automatically after each trial, including on errors or timeouts.
+- **Process cleanup**: Every spawned `llama-server` process is guarded by its exact PID and terminated automatically after each trial or on Ctrl+C (never touches other `llama-server` processes).
+- **Exit codes**: `0` = ran normally, `3` = skipped cleanly because pre-flight/runtime conditions weren't met (low RAM, busy file, competing process, user active, GPU busy, or deadline), nonzero (`1`) = error.
 - **No concurrent GPU load**: Run `llama-autotune` when your GPU is otherwise idle for accurate and stable measurements.
 
 ## Credits & License

@@ -8,7 +8,10 @@ use clap::{Parser, Subcommand};
 use llama_autotune::apply::apply_to_ruvo_settings;
 use llama_autotune::config::CandidateConfig;
 use llama_autotune::gguf::inspect_gguf;
-use llama_autotune::hardware::detect_hardware;
+use llama_autotune::hardware::{
+    check_ram_sufficiency, detect_hardware, estimate_required_ram_mib, preflight_check_files,
+    query_available_ram_mib, DEFAULT_MIN_FREE_RAM_MIB,
+};
 use llama_autotune::output::{
     format_profiles_table, format_trials_table, BenchJsonReport, TuneJsonReport, WinnerJson,
 };
@@ -19,14 +22,20 @@ use llama_autotune::runner::{
     is_llama_bench_binary, LlamaBenchRunner, LlamaServerRunner, ServerRunnerOptions,
 };
 use llama_autotune::scoring::{compute_score, ScoreMode};
-use llama_autotune::search::{estimate_per_layer_expert_mib, run_search, SearchOptions};
-use llama_autotune::sweep::{
-    append_nightly_log, can_fit_before_deadline, check_idle_and_gpu, check_system_busy,
-    current_local_clock, discover_models, format_nightly_summary_line, format_sweep_table,
-    install_ctrlc_handler, is_cancelled, parse_hhmm, seconds_until_deadline, select_largest_model,
-    total_multipart_gguf_bytes, GoalBookkeeping, SweepEntryReport, SweepEntryStatus, SweepGoal,
-    SweepJsonReport, SweepState,
+use llama_autotune::search::{
+    estimate_per_layer_expert_mib, run_search, usable_vram_mib, SearchOptions,
 };
+use llama_autotune::sweep::{
+    append_nightly_log, can_fit_before_deadline, check_competing_processes, check_idle_and_gpu,
+    check_system_busy, current_local_clock, discover_models, format_nightly_summary_line,
+    format_sweep_table, install_ctrlc_handler, is_cancelled, parse_hhmm, seconds_until_deadline,
+    select_largest_model, total_multipart_gguf_bytes, GoalBookkeeping, SweepEntryReport,
+    SweepEntryStatus, SweepGoal, SweepJsonReport, SweepState,
+};
+
+/// Exit code returned when a run is cleanly skipped because pre-flight / runtime conditions
+/// (RAM, busy-file, competing process, user active, GPU busy, or deadline) were not met.
+const EXIT_SKIPPED: u8 = 3;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -74,6 +83,10 @@ enum Commands {
         /// Minimum free VRAM safety margin in MiB (default: 1024 MiB = 1 GiB)
         #[arg(long, default_value_t = 1024)]
         vram_margin_mib: u64,
+
+        /// Minimum free physical RAM safety margin in MiB (default: 4096 MiB = 4 GiB)
+        #[arg(long, default_value_t = DEFAULT_MIN_FREE_RAM_MIB)]
+        min_free_ram_mib: u64,
 
         /// Localhost port to bind llama-server during benchmarking
         #[arg(long, default_value_t = 18111)]
@@ -132,6 +145,10 @@ enum Commands {
         #[arg(long, default_value_t = 1024)]
         vram_margin_mib: u64,
 
+        /// Minimum free physical RAM safety margin in MiB (default: 4096 MiB = 4 GiB)
+        #[arg(long, default_value_t = DEFAULT_MIN_FREE_RAM_MIB)]
+        min_free_ram_mib: u64,
+
         /// Localhost port to bind llama-server
         #[arg(long, default_value_t = 18111)]
         port: u16,
@@ -182,6 +199,10 @@ enum Commands {
         /// Minimum free VRAM safety margin in MiB (default: 1024)
         #[arg(long, default_value_t = 1024)]
         vram_margin_mib: u64,
+
+        /// Minimum free physical RAM safety margin in MiB (default: 4096 MiB = 4 GiB)
+        #[arg(long, default_value_t = DEFAULT_MIN_FREE_RAM_MIB)]
+        min_free_ram_mib: u64,
 
         /// Localhost port to bind llama-server during benchmarking
         #[arg(long, default_value_t = 18111)]
@@ -245,6 +266,7 @@ fn main() -> ExitCode {
             ctx_size,
             score,
             vram_margin_mib,
+            min_free_ram_mib,
             port,
             agent_context,
             gen_tokens,
@@ -253,6 +275,14 @@ fn main() -> ExitCode {
             finalist_repeats,
             no_save,
         } => {
+            if let Err(reason) = preflight_check_files(&server, &model) {
+                eprintln!("Pre-flight failed: {reason}");
+                return ExitCode::FAILURE;
+            }
+            if let Some(reason) = check_competing_processes() {
+                eprintln!("Skipped: {reason}");
+                return ExitCode::from(EXIT_SKIPPED);
+            }
             let gguf = match inspect_gguf(&model) {
                 Ok(g) => g,
                 Err(e) => {
@@ -261,6 +291,8 @@ fn main() -> ExitCode {
                 }
             };
             let hw = detect_hardware(&server);
+            let total_model_bytes = total_multipart_gguf_bytes(&model);
+            let usable_vram = usable_vram_mib(&hw, vram_margin_mib);
 
             let seed = if let Some(ref prof_path) = seed_profile {
                 match load_profile(prof_path) {
@@ -285,6 +317,21 @@ fn main() -> ExitCode {
                 None
             };
             let effective_ctx_size = seed.as_ref().map(|s| s.ctx_size).unwrap_or(ctx_size);
+
+            if let Some(avail_ram) = query_available_ram_mib() {
+                let req_ram = estimate_required_ram_mib(
+                    total_model_bytes,
+                    gguf.block_count,
+                    seed.as_ref().and_then(|s| s.n_cpu_moe),
+                    usable_vram,
+                    effective_ctx_size,
+                    min_free_ram_mib,
+                );
+                if let Err(reason) = check_ram_sufficiency(avail_ram, req_ram, min_free_ram_mib) {
+                    eprintln!("Skipped: {reason}");
+                    return ExitCode::from(EXIT_SKIPPED);
+                }
+            }
 
             if !cli.json {
                 println!(
@@ -337,6 +384,12 @@ fn main() -> ExitCode {
                 finalist_repeats,
                 deadline: None,
                 require_idle_mins: None,
+                busy_file: None,
+                check_competing_procs: true,
+                min_free_ram_mib,
+                total_model_bytes,
+                check_live_ram: true,
+                fake_available_ram_mib: None,
             };
 
             let per_layer_expert_mib = if gguf.is_moe {
@@ -547,12 +600,21 @@ fn main() -> ExitCode {
             ctx_size,
             score,
             vram_margin_mib,
+            min_free_ram_mib,
             port,
             agent_context,
             gen_tokens,
             op_offload_min_batch,
             mut extra_args,
         } => {
+            if let Err(reason) = preflight_check_files(&server, &model) {
+                eprintln!("Pre-flight failed: {reason}");
+                return ExitCode::FAILURE;
+            }
+            if let Some(reason) = check_competing_processes() {
+                eprintln!("Skipped: {reason}");
+                return ExitCode::from(EXIT_SKIPPED);
+            }
             let gguf = match inspect_gguf(&model) {
                 Ok(g) => g,
                 Err(e) => {
@@ -561,6 +623,8 @@ fn main() -> ExitCode {
                 }
             };
             let hw = detect_hardware(&server);
+            let total_model_bytes = total_multipart_gguf_bytes(&model);
+            let usable_vram = usable_vram_mib(&hw, vram_margin_mib);
 
             // Ensure `-c` is forwarded to llama-server; if the user already passed `-c` in
             // extra_args, honor that value as the effective context size.
@@ -575,6 +639,26 @@ fn main() -> ExitCode {
             } else {
                 extra_args.push("-c".into());
                 extra_args.push(ctx_size.to_string());
+            }
+
+            if let Some(avail_ram) = query_available_ram_mib() {
+                let ncmoe = extra_args
+                    .iter()
+                    .position(|a| a == "--n-cpu-moe" || a == "-ncmoe")
+                    .and_then(|pos| extra_args.get(pos + 1))
+                    .and_then(|v| v.parse::<u32>().ok());
+                let req_ram = estimate_required_ram_mib(
+                    total_model_bytes,
+                    gguf.block_count,
+                    ncmoe,
+                    usable_vram,
+                    effective_ctx_size,
+                    min_free_ram_mib,
+                );
+                if let Err(reason) = check_ram_sufficiency(avail_ram, req_ram, min_free_ram_mib) {
+                    eprintln!("Skipped: {reason}");
+                    return ExitCode::from(EXIT_SKIPPED);
+                }
             }
 
             let mut env_vars = BTreeMap::new();
@@ -649,6 +733,7 @@ fn main() -> ExitCode {
             repeats,
             score,
             vram_margin_mib,
+            min_free_ram_mib,
             port,
             agent_context,
             gen_tokens,
@@ -661,6 +746,35 @@ fn main() -> ExitCode {
         } => {
             let clock = current_local_clock();
             let nightly_log_file = format!("nightly-{}.log", clock.date_ymd);
+
+            if !server.is_file() {
+                eprintln!(
+                    "Pre-flight failed: llama-server binary not found: {}",
+                    server.display()
+                );
+                return ExitCode::FAILURE;
+            }
+            match std::process::Command::new(&server)
+                .arg("--version")
+                .output()
+            {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => {
+                    eprintln!(
+                        "Pre-flight failed: {} --version exited with status {}",
+                        server.display(),
+                        out.status
+                    );
+                    return ExitCode::FAILURE;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "Pre-flight failed: could not execute {} --version: {e}",
+                        server.display()
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
 
             let deadline_instant = match deadline {
                 Some(ref hhmm) => match parse_hhmm(hhmm) {
@@ -732,6 +846,7 @@ fn main() -> ExitCode {
 
             let hw = detect_hardware(&server);
             let total_vram_mib = hw.primary_gpu().map(|g| g.total_vram_mib).unwrap_or(0);
+            let usable_vram = usable_vram_mib(&hw, vram_margin_mib);
             let mut state = if no_resume {
                 SweepState::default()
             } else {
@@ -740,6 +855,8 @@ fn main() -> ExitCode {
 
             let total_jobs = inspected.len() * ctx_sizes.len();
             let mut completed_jobs = 0usize;
+            let mut ran_jobs = 0usize;
+            let mut skipped_conditions = 0usize;
             let mut entries = Vec::new();
             let mut interrupted = false;
 
@@ -770,7 +887,7 @@ fn main() -> ExitCode {
                 ),
             );
 
-            'outer: for (model_path, gguf, _) in &inspected {
+            'outer: for (model_path, gguf, total_model_bytes) in &inspected {
                 let model_filename = model_path
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -795,6 +912,7 @@ fn main() -> ExitCode {
                         let rem = dl.saturating_duration_since(Instant::now());
                         if !can_fit_before_deadline(rem, 90) {
                             interrupted = true;
+                            skipped_conditions += 1;
                             let msg = "stopped cleanly at --deadline".to_string();
                             if !cli.json {
                                 eprintln!("[sweep] {msg}");
@@ -806,6 +924,7 @@ fn main() -> ExitCode {
 
                     if let Some(reason) = check_idle_and_gpu(require_idle_mins) {
                         interrupted = true;
+                        skipped_conditions += 1;
                         let msg = format!("stopping for the night: {reason}");
                         if !cli.json {
                             eprintln!("[sweep] {msg}");
@@ -895,6 +1014,7 @@ fn main() -> ExitCode {
                     }
 
                     if let Some(reason) = check_system_busy(busy_file.as_deref()) {
+                        skipped_conditions += 1;
                         if !cli.json {
                             eprintln!("[sweep] SKIPPING {display_name} @ c={ctx_size}: {reason}");
                         }
@@ -926,6 +1046,50 @@ fn main() -> ExitCode {
                         cfg
                     });
 
+                    // Pre-flight RAM check before loading this model
+                    if let Some(avail_ram) = query_available_ram_mib() {
+                        let req_ram = estimate_required_ram_mib(
+                            *total_model_bytes,
+                            gguf.block_count,
+                            seed.as_ref().and_then(|s| s.n_cpu_moe),
+                            usable_vram,
+                            ctx_size,
+                            min_free_ram_mib,
+                        );
+                        if let Err(reason) =
+                            check_ram_sufficiency(avail_ram, req_ram, min_free_ram_mib)
+                        {
+                            skipped_conditions += 1;
+                            if !cli.json {
+                                eprintln!(
+                                    "[sweep] SKIPPING {display_name} @ c={ctx_size}: {reason}"
+                                );
+                            }
+                            let _ = append_nightly_log(
+                                &profile_dir,
+                                &nightly_log_file,
+                                &format!("SKIP {display_name} c={ctx_size}: {reason}"),
+                            );
+                            entries.push(SweepEntryReport {
+                                model_path: model_path.clone(),
+                                model_name: display_name.clone(),
+                                ctx_size,
+                                status: SweepEntryStatus::SkippedBusy,
+                                score: existing_profile.as_ref().map(|p| p.score),
+                                cold_pp_tps: existing_profile
+                                    .as_ref()
+                                    .map(|p| p.metrics.cold_pp_tps),
+                                gen_tps: existing_profile.as_ref().map(|p| p.metrics.gen_tps),
+                                command: existing_profile.as_ref().map(|p| p.command.clone()),
+                                profile_path: existing_profile
+                                    .as_ref()
+                                    .map(|_| existing_profile_path.clone()),
+                                note: reason,
+                            });
+                            continue;
+                        }
+                    }
+
                     if !cli.json {
                         println!(
                             "[sweep] running {display_name} @ c={ctx_size} ({})",
@@ -951,6 +1115,12 @@ fn main() -> ExitCode {
                         finalist_repeats: repeats,
                         deadline: deadline_instant,
                         require_idle_mins,
+                        busy_file: busy_file.clone(),
+                        check_competing_procs: true,
+                        min_free_ram_mib,
+                        total_model_bytes: *total_model_bytes,
+                        check_live_ram: true,
+                        fake_available_ram_mib: None,
                     };
                     let per_layer_expert_mib = if gguf.is_moe {
                         estimate_per_layer_expert_mib(gguf)
@@ -1048,6 +1218,7 @@ fn main() -> ExitCode {
                             state.mark_completed(profile_id);
                             let _ = state.save(&profile_dir);
                             completed_jobs += 1;
+                            ran_jobs += 1;
 
                             let summary_line = format_nightly_summary_line(
                                 &clock.date_ymd,
@@ -1142,8 +1313,13 @@ fn main() -> ExitCode {
                 }
             }
 
-            if interrupted {
+            if is_cancelled() {
                 ExitCode::FAILURE
+            } else if ran_jobs == 0 && skipped_conditions > 0 {
+                ExitCode::from(EXIT_SKIPPED)
+            } else if interrupted {
+                // Ran at least one job, then stopped cleanly for deadline/idle/RAM
+                ExitCode::SUCCESS
             } else {
                 ExitCode::SUCCESS
             }

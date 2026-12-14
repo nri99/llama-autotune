@@ -135,6 +135,158 @@ pub fn parse_typeperf_gpu_memory(csv: &str) -> Option<GpuMemoryUsage> {
         })
 }
 
+/// Query currently available physical system RAM in MiB.
+/// - Windows: `GlobalMemoryStatusEx` (`ullAvailPhys`).
+/// - Linux: `/proc/meminfo` (`MemAvailable`).
+/// - Fallback: `sysinfo::System::available_memory()`.
+pub fn query_available_ram_mib() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut status = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+        if ok != 0 {
+            return Some(status.ull_avail_phys / (1024 * 1024));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+            if let Some(mib) = parse_proc_meminfo_available_mib(&text) {
+                return Some(mib);
+            }
+        }
+    }
+    let mut sys = System::new();
+    sys.refresh_memory();
+    Some(sys.available_memory() / (1024 * 1024))
+}
+
+/// Parse `MemAvailable:` (in kB) from Linux `/proc/meminfo` into MiB.
+pub fn parse_proc_meminfo_available_mib(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb / 1024);
+        }
+    }
+    None
+}
+
+/// Default minimum free physical RAM safety margin (4096 MiB = 4 GiB).
+pub const DEFAULT_MIN_FREE_RAM_MIB: u64 = 4096;
+
+/// Estimate the system RAM (MiB) required to safely load and run a model/candidate,
+/// including `min_free_ram_mib` kept free for the OS and user applications.
+///
+/// - `total_model_bytes`: total on-disk model size (summing all shards for multi-part GGUFs)
+/// - `n_layers`: model block count
+/// - `n_cpu_moe`: if `Some(n)`, CPU-resident MoE expert fraction `(n / n_layers) * 0.85 * model_mib`
+/// - `usable_vram_mib`: GPU VRAM available for weights (free VRAM minus VRAM margin)
+/// - `ctx_size`: target context size (for host KV/compute/staging buffers)
+/// - `min_free_ram_mib`: safety margin of physical RAM to keep free
+pub fn estimate_required_ram_mib(
+    total_model_bytes: u64,
+    n_layers: u32,
+    n_cpu_moe: Option<u32>,
+    usable_vram_mib: u64,
+    ctx_size: u32,
+    min_free_ram_mib: u64,
+) -> u64 {
+    let model_mib = total_model_bytes / (1024 * 1024);
+    let ram_weights_mib = match n_cpu_moe {
+        Some(ncmoe) if n_layers > 0 => {
+            let frac_cpu = (ncmoe.min(n_layers) as f64) / (n_layers as f64);
+            ((model_mib as f64) * 0.85 * frac_cpu).ceil() as u64
+        }
+        _ => model_mib.saturating_sub(usable_vram_mib),
+    };
+    // Host compute/staging/KV buffers: 512 MiB base + 16 MiB per 1K context
+    let host_buffers_mib = 512 + ((ctx_size as u64) / 1024) * 16;
+    ram_weights_mib
+        .saturating_add(host_buffers_mib)
+        .saturating_add(min_free_ram_mib)
+}
+
+/// Check whether `available_ram_mib` satisfies `required_ram_mib`.
+/// Returns `Err(reason)` if system RAM is insufficient.
+pub fn check_ram_sufficiency(
+    available_ram_mib: u64,
+    required_ram_mib: u64,
+    min_free_ram_mib: u64,
+) -> Result<(), String> {
+    if available_ram_mib < required_ram_mib {
+        Err(format!(
+            "insufficient RAM: need ~{required_ram_mib} MiB (incl. {min_free_ram_mib} MiB safety margin), only {available_ram_mib} MiB available"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Verify that the model file is readable and that `llama-server` exists and runs `--version`.
+pub fn preflight_check_files(server_path: &Path, model_path: &Path) -> Result<(), String> {
+    if !model_path.is_file() {
+        return Err(format!(
+            "model file does not exist or is not a regular file: {}",
+            model_path.display()
+        ));
+    }
+    let mut f = std::fs::File::open(model_path)
+        .map_err(|e| format!("model file not readable ({}): {e}", model_path.display()))?;
+    let mut magic = [0u8; 4];
+    std::io::Read::read_exact(&mut f, &mut magic).map_err(|e| {
+        format!(
+            "model file unreadable/truncated ({}): {e}",
+            model_path.display()
+        )
+    })?;
+
+    if !server_path.is_file() {
+        return Err(format!(
+            "llama-server binary not found: {}",
+            server_path.display()
+        ));
+    }
+    let out = Command::new(server_path)
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("failed to execute {} --version: {e}", server_path.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{} --version exited with status {}",
+            server_path.display(),
+            out.status
+        ));
+    }
+    Ok(())
+}
+
 /// Query aggregate GPU utilization percentage on Windows via `\GPU Engine(*)\Utilization Percentage`.
 /// Returns `None` on non-Windows or if the counter is unavailable.
 pub fn query_gpu_utilization_pct() -> Option<f64> {
@@ -495,6 +647,57 @@ Available devices:
         // 3D total = 12.5 + 15.0 = 27.5%, Copy total = 4.0% -> max = 27.5%
         let util = parse_typeperf_gpu_utilization(csv).expect("parse util");
         assert!((util - 27.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_linux_proc_meminfo_available_mib() {
+        let sample = "\
+MemTotal:       32876544 kB
+MemFree:         2048000 kB
+MemAvailable:   16777216 kB
+Buffers:          512000 kB
+";
+        // 16777216 kB / 1024 = 16384 MiB
+        assert_eq!(parse_proc_meminfo_available_mib(sample), Some(16384));
+        assert_eq!(parse_proc_meminfo_available_mib("MemTotal: 100 kB\n"), None);
+    }
+
+    #[test]
+    fn estimates_required_ram_and_checks_sufficiency() {
+        // Case 1: 35B MoE (13043 MiB, 40 layers, ncmoe=36, ctx=32768, margin=4096)
+        // ram_weights = ceil(13043 * 0.85 * 36 / 40) = ceil(9977.895) = 9978 MiB
+        // host_buffers = 512 + 32 * 16 = 1024 MiB
+        // total required = 9978 + 1024 + 4096 = 15098 MiB
+        let req_moe =
+            estimate_required_ram_mib(13043 * 1024 * 1024, 40, Some(36), 6778, 32768, 4096);
+        assert_eq!(req_moe, 15098);
+        assert!(check_ram_sufficiency(16000, req_moe, 4096).is_ok());
+        assert!(check_ram_sufficiency(14000, req_moe, 4096).is_err());
+
+        // Case 2: 70B dense (40000 MiB, usable_vram=6778, ctx=32768, margin=4096)
+        // ram_weights = 40000 - 6778 = 33222 MiB
+        // host_buffers = 1024 MiB
+        // total required = 33222 + 1024 + 4096 = 38342 MiB
+        let req_70b = estimate_required_ram_mib(40000 * 1024 * 1024, 80, None, 6778, 32768, 4096);
+        assert_eq!(req_70b, 38342);
+        assert!(check_ram_sufficiency(24000, req_70b, 4096).is_err());
+
+        // Case 3: Small 4B model (3000 MiB) fits in 6778 MiB VRAM -> ram_weights = 0
+        // host_buffers (16K) = 512 + 16 * 16 = 768 MiB -> total required = 4864 MiB
+        let req_small = estimate_required_ram_mib(3000 * 1024 * 1024, 24, None, 6778, 16384, 4096);
+        assert_eq!(req_small, 4864);
+    }
+
+    #[test]
+    fn preflight_rejects_missing_model_or_server() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing_model = tmp.path().join("nope.gguf");
+        let missing_server = tmp.path().join("nope-server");
+        assert!(preflight_check_files(&missing_server, &missing_model).is_err());
+
+        let model = tmp.path().join("ok.gguf");
+        std::fs::write(&model, b"GGUF\x03\x00\x00\x00").expect("write");
+        assert!(preflight_check_files(&missing_server, &model).is_err());
     }
 
     #[test]
