@@ -34,6 +34,150 @@ impl HardwareInfo {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GpuMemoryUsage {
+    pub dedicated_mib: u64,
+    pub shared_mib: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryPressure {
+    VramSpill {
+        shared_delta_mib: u64,
+        dedicated_mib: u64,
+    },
+    VramMarginExceeded {
+        free_dedicated_mib: u64,
+        required_margin_mib: u64,
+    },
+}
+
+/// Query OS-level GPU dedicated and shared memory usage.
+/// On Windows, reads `\GPU Adapter Memory(*)\Dedicated Usage` and `\Shared Usage` via `typeperf`.
+/// Returns `None` on platforms where the counter is unavailable.
+pub fn query_gpu_memory_usage() -> Option<GpuMemoryUsage> {
+    #[cfg(windows)]
+    {
+        let output = Command::new("typeperf")
+            .args([
+                "-sc",
+                "1",
+                r"\GPU Adapter Memory(*)\Dedicated Usage",
+                r"\GPU Adapter Memory(*)\Shared Usage",
+            ])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        parse_typeperf_gpu_memory(&stdout)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Parse CSV output from `typeperf -sc 1 "\GPU Adapter Memory(*)\Dedicated Usage" "\GPU Adapter Memory(*)\Shared Usage"`.
+/// Picks the adapter with the highest dedicated usage (the active discrete GPU).
+pub fn parse_typeperf_gpu_memory(csv: &str) -> Option<GpuMemoryUsage> {
+    let mut header_cols: Option<Vec<String>> = None;
+    let mut value_cols: Option<Vec<String>> = None;
+
+    for raw_line in csv.lines() {
+        let line = raw_line.trim();
+        if !line.starts_with('"') {
+            continue;
+        }
+        let cols: Vec<String> = line
+            .split(',')
+            .map(|c| c.trim().trim_matches('"').to_string())
+            .collect();
+        if header_cols.is_none() {
+            if cols.first().map(|s| s.contains("PDH-CSV")).unwrap_or(false) {
+                header_cols = Some(cols);
+            }
+        } else {
+            value_cols = Some(cols);
+            break;
+        }
+    }
+
+    let headers = header_cols?;
+    let values = value_cols?;
+    if headers.len() != values.len() || headers.len() < 2 {
+        return None;
+    }
+
+    // Group dedicated & shared usage by adapter instance name inside `gpu adapter memory(<id>)`.
+    let mut adapters: std::collections::BTreeMap<String, (u64, u64)> =
+        std::collections::BTreeMap::new();
+    for (h, v) in headers.iter().skip(1).zip(values.iter().skip(1)) {
+        let hl = h.to_ascii_lowercase();
+        let bytes = v.parse::<f64>().ok().unwrap_or(0.0).max(0.0) as u64;
+        let mib = bytes / (1024 * 1024);
+        let key = extract_adapter_instance(&hl).unwrap_or_else(|| "default".to_string());
+        let entry = adapters.entry(key).or_insert((0, 0));
+        if hl.ends_with(r"\dedicated usage") {
+            entry.0 = mib;
+        } else if hl.ends_with(r"\shared usage") {
+            entry.1 = mib;
+        }
+    }
+
+    adapters
+        .into_values()
+        .max_by_key(|(ded, sh)| (*ded, *sh))
+        .map(|(dedicated_mib, shared_mib)| GpuMemoryUsage {
+            dedicated_mib,
+            shared_mib,
+        })
+}
+
+fn extract_adapter_instance(header_lower: &str) -> Option<String> {
+    let start = header_lower.find('(')?;
+    let end = header_lower[start + 1..].find(')')?;
+    Some(header_lower[start + 1..start + 1 + end].to_string())
+}
+
+/// Detect silent WDDM/Vulkan VRAM spill into shared system memory or dedicated VRAM margin violations.
+pub fn detect_memory_pressure(
+    before: GpuMemoryUsage,
+    after: GpuMemoryUsage,
+    total_vram_mib: u64,
+    vram_margin_mib: u64,
+) -> Option<MemoryPressure> {
+    let shared_delta_mib = after.shared_mib.saturating_sub(before.shared_mib);
+    let free_dedicated_mib = total_vram_mib.saturating_sub(after.dedicated_mib);
+
+    // Large jump in shared GPU memory (>= 1024 MiB) is a clear spill regardless of reported VRAM.
+    if shared_delta_mib >= 1024 {
+        return Some(MemoryPressure::VramSpill {
+            shared_delta_mib,
+            dedicated_mib: after.dedicated_mib,
+        });
+    }
+
+    // Moderate jump in shared GPU memory (>= 384 MiB) while dedicated VRAM is within the safety
+    // margin of full capacity indicates WDDM spilling allocations into system RAM.
+    if shared_delta_mib >= 384 && total_vram_mib > 0 && free_dedicated_mib <= vram_margin_mib {
+        return Some(MemoryPressure::VramSpill {
+            shared_delta_mib,
+            dedicated_mib: after.dedicated_mib,
+        });
+    }
+
+    if total_vram_mib > 0 && vram_margin_mib > 0 && free_dedicated_mib < vram_margin_mib {
+        return Some(MemoryPressure::VramMarginExceeded {
+            free_dedicated_mib,
+            required_margin_mib: vram_margin_mib,
+        });
+    }
+
+    None
+}
+
 /// Detect system RAM, CPU cores, and GPUs via `<llama_binary> --list-devices`.
 pub fn detect_hardware(llama_binary: &Path) -> HardwareInfo {
     let mut sys = System::new();
@@ -177,5 +321,57 @@ Available devices:
         assert_eq!(devs[0].id, "Metal0");
         assert_eq!(devs[0].total_vram_mib, 36864);
         assert_eq!(devs[0].free_vram_mib, 36864);
+    }
+
+    #[test]
+    fn parses_typeperf_gpu_memory_csv() {
+        let csv = r#"
+"(PDH-CSV 4.0)","\\HOST\GPU Adapter Memory(luid_0x00000000_0x00012163_phys_0)\Dedicated Usage","\\HOST\GPU Adapter Memory(luid_0x00000000_0x0001568B_phys_0)\Dedicated Usage","\\HOST\GPU Adapter Memory(luid_0x00000000_0x00012163_phys_0)\Shared Usage","\\HOST\GPU Adapter Memory(luid_0x00000000_0x0001568B_phys_0)\Shared Usage"
+"12/14/2026 14:21:54.630","1073741824.000000","0.000000","268435456.000000","8192.000000"
+"#;
+        // 1073741824 bytes = 1024 MiB dedicated, 268435456 bytes = 256 MiB shared
+        let usage = parse_typeperf_gpu_memory(csv).expect("should parse typeperf CSV");
+        assert_eq!(usage.dedicated_mib, 1024);
+        assert_eq!(usage.shared_mib, 256);
+    }
+
+    #[test]
+    fn detects_wddm_shared_memory_spill_and_margin_violation() {
+        let before = GpuMemoryUsage {
+            dedicated_mib: 800,
+            shared_mib: 120,
+        };
+        // Normal load: 6400 MiB dedicated (1776 MiB free >= 1024), +180 MiB shared -> OK
+        let normal = GpuMemoryUsage {
+            dedicated_mib: 6400,
+            shared_mib: 300,
+        };
+        assert_eq!(detect_memory_pressure(before, normal, 8176, 1024), None);
+
+        // Spill: dedicated hits 7600 MiB (576 free <= 1024) and shared jumps +600 MiB
+        let spilled = GpuMemoryUsage {
+            dedicated_mib: 7600,
+            shared_mib: 720,
+        };
+        assert_eq!(
+            detect_memory_pressure(before, spilled, 8176, 1024),
+            Some(MemoryPressure::VramSpill {
+                shared_delta_mib: 600,
+                dedicated_mib: 7600,
+            })
+        );
+
+        // Margin exceeded without big shared jump: dedicated 7400 (776 free < 1024), shared +100
+        let tight = GpuMemoryUsage {
+            dedicated_mib: 7400,
+            shared_mib: 220,
+        };
+        assert_eq!(
+            detect_memory_pressure(before, tight, 8176, 1024),
+            Some(MemoryPressure::VramMarginExceeded {
+                free_dedicated_mib: 776,
+                required_margin_mib: 1024,
+            })
+        );
     }
 }

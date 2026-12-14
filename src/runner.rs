@@ -10,7 +10,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::config::CandidateConfig;
-use crate::hardware::query_llama_devices;
+use crate::hardware::{
+    detect_memory_pressure, query_gpu_memory_usage, query_llama_devices, MemoryPressure,
+};
 use crate::scoring::Metrics;
 use crate::search::{FailureKind, MeasurementFailure, Measurer};
 
@@ -41,6 +43,7 @@ pub struct ServerRunnerOptions {
     pub server_path: PathBuf,
     pub model_path: PathBuf,
     pub port: u16,
+    pub total_vram_mib: u64,
     pub vram_margin_mib: u64,
     pub startup_timeout: Duration,
     pub request_timeout: Duration,
@@ -67,6 +70,7 @@ impl LlamaServerRunner {
         ctx_size: u32,
     ) -> Result<Metrics, MeasurementFailure> {
         let started = Instant::now();
+        let before_gpu_mem = query_gpu_memory_usage();
 
         let mut cmd = Command::new(&self.opts.server_path);
         cmd.arg("-m")
@@ -157,22 +161,39 @@ impl LlamaServerRunner {
             }
         }
 
-        // 2. Check live VRAM safety margin if reported by llama-server --list-devices
-        let free_vram_mib_loaded = query_llama_devices(&self.opts.server_path)
-            .and_then(|devs| devs.into_iter().next())
-            .filter(|g| g.total_vram_mib > 0)
-            .map(|g| g.free_vram_mib);
+        // 2. Check live VRAM safety margin and WDDM shared-memory spill right after loading
+        let after_load_gpu_mem = query_gpu_memory_usage();
+        if let (Some(before), Some(after)) = (before_gpu_mem, after_load_gpu_mem) {
+            if let Some(pressure) = detect_memory_pressure(
+                before,
+                after,
+                self.opts.total_vram_mib,
+                self.opts.vram_margin_mib,
+            ) {
+                return Err(pressure_to_failure(pressure, started));
+            }
+        }
 
-        if let Some(free_mib) = free_vram_mib_loaded {
-            if self.opts.vram_margin_mib > 0 && free_mib < self.opts.vram_margin_mib {
-                return Err(MeasurementFailure {
-                    kind: FailureKind::VramMarginExceeded,
-                    message: format!(
-                        "only {free_mib} MiB free VRAM remaining (margin requires {} MiB)",
-                        self.opts.vram_margin_mib
-                    ),
-                    elapsed_secs: started.elapsed().as_secs_f64(),
-                });
+        let free_vram_mib_loaded = match (after_load_gpu_mem, self.opts.total_vram_mib) {
+            (Some(after), total) if total > 0 => Some(total.saturating_sub(after.dedicated_mib)),
+            _ => query_llama_devices(&self.opts.server_path)
+                .and_then(|devs| devs.into_iter().next())
+                .filter(|g| g.total_vram_mib > 0)
+                .map(|g| g.free_vram_mib),
+        };
+
+        if after_load_gpu_mem.is_none() {
+            if let Some(free_mib) = free_vram_mib_loaded {
+                if self.opts.vram_margin_mib > 0 && free_mib < self.opts.vram_margin_mib {
+                    return Err(MeasurementFailure {
+                        kind: FailureKind::VramMarginExceeded,
+                        message: format!(
+                            "only {free_mib} MiB free VRAM remaining (margin requires {} MiB)",
+                            self.opts.vram_margin_mib
+                        ),
+                        elapsed_secs: started.elapsed().as_secs_f64(),
+                    });
+                }
             }
         }
 
@@ -200,6 +221,19 @@ impl LlamaServerRunner {
         });
 
         let resp1: ChatResponse = send_chat(&agent, &chat_url, req1_body, &stderr_lines, started)?;
+
+        // Check for lazy compute/KV-buffer VRAM spill after the first ~8K prefill
+        if let (Some(before), Some(after_req1)) = (before_gpu_mem, query_gpu_memory_usage()) {
+            if let Some(pressure) = detect_memory_pressure(
+                before,
+                after_req1,
+                self.opts.total_vram_mib,
+                self.opts.vram_margin_mib,
+            ) {
+                return Err(pressure_to_failure(pressure, started));
+            }
+        }
+
         let timings1 = resp1.timings.ok_or_else(|| MeasurementFailure {
             kind: FailureKind::HttpError,
             message: "llama-server response missing timings object".into(),
@@ -475,6 +509,31 @@ fn send_chat(
                 elapsed_secs: started.elapsed().as_secs_f64(),
             })
         }
+    }
+}
+
+fn pressure_to_failure(pressure: MemoryPressure, started: Instant) -> MeasurementFailure {
+    match pressure {
+        MemoryPressure::VramSpill {
+            shared_delta_mib,
+            dedicated_mib,
+        } => MeasurementFailure {
+            kind: FailureKind::VramSpill,
+            message: format!(
+                "detected silent VRAM spill (+{shared_delta_mib} MiB shared GPU memory, {dedicated_mib} MiB dedicated)"
+            ),
+            elapsed_secs: started.elapsed().as_secs_f64(),
+        },
+        MemoryPressure::VramMarginExceeded {
+            free_dedicated_mib,
+            required_margin_mib,
+        } => MeasurementFailure {
+            kind: FailureKind::VramMarginExceeded,
+            message: format!(
+                "only {free_dedicated_mib} MiB dedicated VRAM free (margin requires {required_margin_mib} MiB)"
+            ),
+            elapsed_secs: started.elapsed().as_secs_f64(),
+        },
     }
 }
 

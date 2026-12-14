@@ -217,10 +217,12 @@ fn main() -> ExitCode {
                 };
                 run_search(&mut runner, &gguf, &hw, &search_opts)
             } else {
+                let total_vram_mib = hw.primary_gpu().map(|g| g.total_vram_mib).unwrap_or(0);
                 let mut runner = LlamaServerRunner::new(ServerRunnerOptions {
                     server_path: server.clone(),
                     model_path: model.clone(),
                     port,
+                    total_vram_mib,
                     vram_margin_mib,
                     startup_timeout: Duration::from_secs(120),
                     request_timeout: Duration::from_secs(180),
@@ -391,10 +393,12 @@ fn main() -> ExitCode {
                 env_vars.insert("GGML_OP_OFFLOAD_MIN_BATCH".into(), mb.to_string());
             }
 
+            let total_vram_mib = hw.primary_gpu().map(|g| g.total_vram_mib).unwrap_or(0);
             let runner = LlamaServerRunner::new(ServerRunnerOptions {
                 server_path: server,
                 model_path: model,
                 port,
+                total_vram_mib,
                 vram_margin_mib,
                 startup_timeout: Duration::from_secs(120),
                 request_timeout: Duration::from_secs(180),
