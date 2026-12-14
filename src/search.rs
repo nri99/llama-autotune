@@ -726,12 +726,7 @@ fn run_seeded_hill_climb<M: Measurer>(
     if model.is_moe {
         // 2a. +/-1 and +/-2 ncmoe around best-so-far
         let seed_n = seed_cfg.n_cpu_moe.unwrap_or(0);
-        let down_deltas: &[u32] = if seed_n >= layers {
-            &[1, 2, 4, 6]
-        } else {
-            &[1, 2]
-        };
-        for &delta in down_deltas {
+        for delta in [1u32, 2] {
             if runner.out_of_budget() || runner.elapsed() >= explore_cap {
                 break;
             }
@@ -769,14 +764,29 @@ fn run_seeded_hill_climb<M: Measurer>(
             }
         }
 
-        // 2b. Cache sizes 1536 / 2048 / 2560 within margin using VRAM-neutral layer trade
+        // 2a-kv. Toggle KV cache quantization (q8_0 vs f16) before cache trade: freeing VRAM via
+        //        q8_0 can unlock larger --moe-cache-mib within the safety margin.
+        if !runner.out_of_budget() && runner.elapsed() < explore_cap {
+            if let Some(mut c) = runner.best_config() {
+                let target_kv = if c.cache_type_k == KvCacheType::F16 {
+                    KvCacheType::Q8_0
+                } else {
+                    KvCacheType::F16
+                };
+                c.cache_type_k = target_kv;
+                c.cache_type_v = target_kv;
+                runner.try_candidate("hill-kv-cache", c, true);
+            }
+        }
+
+        // 2b. Cache sizes 1536 / 1792 / 2048 / 2560 / 1024 within margin using VRAM-neutral layer trade
         let max_cache = ((usable_vram as f64) * 0.75) as u32;
-        for target_cache in [2560u32, 1536, 2048] {
-            if target_cache > max_cache.max(2048)
-                || runner.out_of_budget()
-                || runner.elapsed() >= explore_cap
-            {
+        for target_cache in [1536u32, 1792, 2048, 2560, 1024] {
+            if runner.out_of_budget() || runner.elapsed() >= explore_cap {
                 break;
+            }
+            if target_cache > max_cache.max(2048) {
+                continue;
             }
             let cur = runner.best_config().unwrap_or_else(|| seed_cfg.clone());
             let cur_cache = cur.moe_cache_mib.unwrap_or(0);
@@ -849,7 +859,7 @@ fn run_seeded_hill_climb<M: Measurer>(
     if model.is_moe {
         let experts_in_ram = runner.best_config().and_then(|c| c.n_cpu_moe).unwrap_or(0) > 0;
         if experts_in_ram {
-            for min_batch in [64u32, 128, 32] {
+            for min_batch in [64u32, 128, 32, 256] {
                 if runner.out_of_budget() || runner.elapsed() >= explore_cap {
                     break;
                 }
@@ -1955,6 +1965,7 @@ mod tests {
                 } else if cfg.n_cpu_moe == Some(33)
                     && cfg.moe_cache_mib == Some(2048)
                     && cfg.ubatch_size == 2048
+                    && cfg.cache_type_k == KvCacheType::F16
                     && cfg.spec_type == SpecType::NgramMod
                     && cfg.op_offload_min_batch.is_none()
                 {
