@@ -5,13 +5,14 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
+use llama_autotune::config::CandidateConfig;
 use llama_autotune::gguf::inspect_gguf;
 use llama_autotune::hardware::detect_hardware;
 use llama_autotune::output::{
     format_profiles_table, format_trials_table, BenchJsonReport, TuneJsonReport, WinnerJson,
 };
 use llama_autotune::profile::{
-    build_profile_id, default_profile_dir, list_profiles, save_profile, SavedProfile,
+    build_profile_id, default_profile_dir, list_profiles, load_profile, save_profile, SavedProfile,
 };
 use llama_autotune::runner::{
     is_llama_bench_binary, LlamaBenchRunner, LlamaServerRunner, ServerRunnerOptions,
@@ -77,6 +78,18 @@ enum Commands {
         /// Tokens to generate per measurement request
         #[arg(long, default_value_t = 64)]
         gen_tokens: u32,
+
+        /// Seed with existing llama-server flags (measured first; search hill-climbs around it)
+        #[arg(long)]
+        seed_command: Option<String>,
+
+        /// Seed from a previously saved profile JSON file
+        #[arg(long)]
+        seed_profile: Option<PathBuf>,
+
+        /// Number of repeat measurements per finalist for median & noise-spread verification
+        #[arg(long, default_value_t = 3)]
+        finalist_repeats: usize,
 
         /// Do not save the winning profile to disk
         #[arg(long)]
@@ -148,6 +161,9 @@ fn main() -> ExitCode {
             port,
             agent_context,
             gen_tokens,
+            seed_command,
+            seed_profile,
+            finalist_repeats,
             no_save,
         } => {
             let gguf = match inspect_gguf(&model) {
@@ -158,6 +174,26 @@ fn main() -> ExitCode {
                 }
             };
             let hw = detect_hardware(&server);
+
+            let seed = if let Some(ref prof_path) = seed_profile {
+                match load_profile(prof_path) {
+                    Ok(p) => Some(p.winner),
+                    Err(e) => {
+                        eprintln!("Error loading seed profile {}: {e}", prof_path.display());
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else if let Some(ref seed_cmd) = seed_command {
+                match CandidateConfig::from_seed_args(seed_cmd, ctx_size, gguf.is_moe) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        eprintln!("Error parsing --seed-command: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                None
+            };
 
             if !cli.json {
                 println!(
@@ -206,6 +242,8 @@ fn main() -> ExitCode {
                 budget: Duration::from_secs(budget_secs),
                 vram_margin_mib,
                 verbose: !cli.json,
+                seed,
+                finalist_repeats,
             };
 
             let outcome = if is_llama_bench_binary(&server) {
@@ -293,6 +331,7 @@ fn main() -> ExitCode {
                     elapsed_secs: outcome.elapsed_secs,
                     budget_exhausted: outcome.budget_exhausted,
                     trials: outcome.trials,
+                    verification: outcome.verification,
                     winner: winner_json,
                     saved_profile_path,
                 };
@@ -305,6 +344,38 @@ fn main() -> ExitCode {
                 }
             } else {
                 println!("\n{}", format_trials_table(&outcome));
+                if let Some(v) = &outcome.verification {
+                    println!(
+                        "Verification ({}x median): {}",
+                        v.seed_scores.len(),
+                        v.verdict
+                    );
+                    println!(
+                        "  Seed scores:       {:?} -> median {:.2} (spread {:.2})",
+                        v.seed_scores
+                            .iter()
+                            .map(|x| (x * 100.0).round() / 100.0)
+                            .collect::<Vec<_>>(),
+                        v.seed_median,
+                        v.seed_spread
+                    );
+                    if let (Some(idx), Some(c_med), Some(c_spr)) = (
+                        v.challenger_trial_index,
+                        v.challenger_median,
+                        v.challenger_spread,
+                    ) {
+                        println!(
+                            "  Challenger #{idx}:     {:?} -> median {:.2} (spread {:.2})",
+                            v.challenger_scores
+                                .iter()
+                                .map(|x| (x * 100.0).round() / 100.0)
+                                .collect::<Vec<_>>(),
+                            c_med,
+                            c_spr
+                        );
+                    }
+                    println!();
+                }
                 if let Some(w) = &winner_json {
                     println!("Winner (trial #{}, score {:.2}):", w.trial_index, w.score);
                     println!("  {}\n", w.command);

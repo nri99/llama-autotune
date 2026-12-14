@@ -80,6 +80,145 @@ pub struct CandidateConfig {
 }
 
 impl CandidateConfig {
+    /// Parse a llama-server argument string (such as `--n-cpu-moe 34 --moe-cache-mib 2048 ...`
+    /// or a full command line) into a `CandidateConfig`.
+    pub fn from_seed_args(
+        args_str: &str,
+        default_ctx_size: u32,
+        is_moe: bool,
+    ) -> Result<Self, String> {
+        let tokens = split_shell_words(args_str);
+        if tokens.is_empty() {
+            return Err("seed command is empty".into());
+        }
+
+        let mut cfg = CandidateConfig {
+            ctx_size: default_ctx_size,
+            n_cpu_moe: if is_moe { Some(0) } else { None },
+            moe_cache_mib: if is_moe { Some(0) } else { None },
+            n_gpu_layers: if is_moe { None } else { Some(999) },
+            batch_size: 2048,
+            ubatch_size: 512,
+            flash_attn: FlashAttn::On,
+            cache_type_k: KvCacheType::F16,
+            cache_type_v: KvCacheType::F16,
+            spec_ngram_mod: false,
+            load_mode: LoadMode::None,
+            op_offload_min_batch: None,
+        };
+
+        let mut i = 0;
+        while i < tokens.len() {
+            let tok = &tokens[i];
+            if let Some(val) = tok.strip_prefix("GGML_OP_OFFLOAD_MIN_BATCH=") {
+                cfg.op_offload_min_batch = Some(
+                    val.parse::<u32>()
+                        .map_err(|_| format!("invalid GGML_OP_OFFLOAD_MIN_BATCH: {val}"))?,
+                );
+                i += 1;
+                continue;
+            }
+            if let Some(val) = tok.strip_prefix("$env:GGML_OP_OFFLOAD_MIN_BATCH=") {
+                let cleaned = val
+                    .trim_end_matches(';')
+                    .trim_matches('"')
+                    .trim_matches('\'');
+                cfg.op_offload_min_batch = Some(
+                    cleaned
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid GGML_OP_OFFLOAD_MIN_BATCH: {cleaned}"))?,
+                );
+                i += 1;
+                continue;
+            }
+
+            let next_val = |idx: &mut usize, flag: &str| -> Result<String, String> {
+                *idx += 1;
+                tokens
+                    .get(*idx)
+                    .cloned()
+                    .ok_or_else(|| format!("missing value for {flag}"))
+            };
+
+            match tok.as_str() {
+                "-c" | "--ctx-size" => {
+                    let v = next_val(&mut i, tok)?;
+                    cfg.ctx_size = v.parse().map_err(|_| format!("invalid {tok}: {v}"))?;
+                }
+                "-ncmoe" | "--n-cpu-moe" => {
+                    let v = next_val(&mut i, tok)?;
+                    cfg.n_cpu_moe = Some(v.parse().map_err(|_| format!("invalid {tok}: {v}"))?);
+                }
+                "--moe-cache-mib" => {
+                    let v = next_val(&mut i, tok)?;
+                    cfg.moe_cache_mib = Some(v.parse().map_err(|_| format!("invalid {tok}: {v}"))?);
+                }
+                "-ngl" | "--gpu-layers" | "--n-gpu-layers" => {
+                    let v = next_val(&mut i, tok)?;
+                    cfg.n_gpu_layers = Some(v.parse().map_err(|_| format!("invalid {tok}: {v}"))?);
+                }
+                "-b" | "--batch-size" => {
+                    let v = next_val(&mut i, tok)?;
+                    cfg.batch_size = v.parse().map_err(|_| format!("invalid {tok}: {v}"))?;
+                }
+                "-ub" | "--ubatch-size" => {
+                    let v = next_val(&mut i, tok)?;
+                    cfg.ubatch_size = v.parse().map_err(|_| format!("invalid {tok}: {v}"))?;
+                }
+                "-fa" | "--flash-attn" => {
+                    if let Some(peek) = tokens.get(i + 1) {
+                        match peek.to_ascii_lowercase().as_str() {
+                            "on" | "1" | "true" | "auto" => {
+                                cfg.flash_attn = FlashAttn::On;
+                                i += 1;
+                            }
+                            "off" | "0" | "false" => {
+                                cfg.flash_attn = FlashAttn::Off;
+                                i += 1;
+                            }
+                            _ => {
+                                cfg.flash_attn = FlashAttn::On;
+                            }
+                        }
+                    } else {
+                        cfg.flash_attn = FlashAttn::On;
+                    }
+                }
+                "-ctk" | "--cache-type-k" => {
+                    let v = next_val(&mut i, tok)?;
+                    cfg.cache_type_k = parse_kv_type(&v)?;
+                }
+                "-ctv" | "--cache-type-v" => {
+                    let v = next_val(&mut i, tok)?;
+                    cfg.cache_type_v = parse_kv_type(&v)?;
+                }
+                "--spec-type" => {
+                    let v = next_val(&mut i, tok)?;
+                    cfg.spec_ngram_mod = v.to_ascii_lowercase().contains("ngram-mod");
+                }
+                "-lm" | "--load-mode" => {
+                    let v = next_val(&mut i, tok)?;
+                    cfg.load_mode = match v.to_ascii_lowercase().as_str() {
+                        "none" => LoadMode::None,
+                        "mmap" | "auto" => LoadMode::Mmap,
+                        other => return Err(format!("unsupported --load-mode: {other}")),
+                    };
+                }
+                // Skip model/host/port flags if user pasted a full llama-server command
+                "-m" | "--model" | "--host" | "--port" | "-np" | "--parallel" => {
+                    let _ = next_val(&mut i, tok)?;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+
+        if cfg.ubatch_size > cfg.batch_size {
+            cfg.batch_size = cfg.ubatch_size;
+        }
+        Ok(cfg)
+    }
+
     /// Build the llama-server CLI arguments (excluding binary name, `-m`, `--host`, `--port`).
     pub fn to_server_flags(&self) -> Vec<String> {
         let mut args = Vec::new();
@@ -209,6 +348,38 @@ pub fn quote_arg(s: &str) -> String {
     }
 }
 
+fn parse_kv_type(v: &str) -> Result<KvCacheType, String> {
+    match v.to_ascii_lowercase().as_str() {
+        "f16" => Ok(KvCacheType::F16),
+        "q8_0" => Ok(KvCacheType::Q8_0),
+        other => Err(format!("unsupported KV cache type for tuning: {other}")),
+    }
+}
+
+fn split_shell_words(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+
+    for ch in input.chars() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if !current.is_empty() {
+                    words.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,5 +484,19 @@ mod tests {
         assert!(cmd.contains("\"/opt/my llama/llama-server\""));
         assert!(cmd.contains("-m \"/models/test model.gguf\""));
         assert!(cmd.contains("-ngl 99"));
+    }
+
+    #[test]
+    fn parses_seed_command_into_candidate_config() {
+        let seed = "--n-cpu-moe 34 --moe-cache-mib 2048 --load-mode none -fa on --spec-type ngram-mod -ub 2048 -b 4096";
+        let cfg = CandidateConfig::from_seed_args(seed, 16384, true).expect("parse seed");
+        assert_eq!(cfg.ctx_size, 16384);
+        assert_eq!(cfg.n_cpu_moe, Some(34));
+        assert_eq!(cfg.moe_cache_mib, Some(2048));
+        assert_eq!(cfg.load_mode, LoadMode::None);
+        assert_eq!(cfg.flash_attn, FlashAttn::On);
+        assert!(cfg.spec_ngram_mod);
+        assert_eq!(cfg.ubatch_size, 2048);
+        assert_eq!(cfg.batch_size, 4096);
     }
 }

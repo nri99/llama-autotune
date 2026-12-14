@@ -8,7 +8,7 @@ use crate::gguf::GgufInfo;
 use crate::hardware::HardwareInfo;
 use crate::profile::SavedProfile;
 use crate::scoring::{Metrics, ScoreMode};
-use crate::search::{SearchOutcome, TrialResult};
+use crate::search::{FinalistVerification, SearchOutcome, TrialResult};
 
 #[derive(Debug, Serialize)]
 pub struct TuneJsonReport {
@@ -18,6 +18,7 @@ pub struct TuneJsonReport {
     pub elapsed_secs: f64,
     pub budget_exhausted: bool,
     pub trials: Vec<TrialResult>,
+    pub verification: Option<FinalistVerification>,
     pub winner: Option<WinnerJson>,
     pub saved_profile_path: Option<PathBuf>,
 }

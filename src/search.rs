@@ -54,6 +54,24 @@ pub struct SearchOptions {
     pub budget: Duration,
     pub vram_margin_mib: u64,
     pub verbose: bool,
+    /// Optional user-provided seed configuration measured first; search hill-climbs around it.
+    pub seed: Option<CandidateConfig>,
+    /// Number of measurements per finalist for median & noise-spread verification (default: 3).
+    pub finalist_repeats: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FinalistVerification {
+    pub seed_scores: Vec<f64>,
+    pub seed_median: f64,
+    pub seed_spread: f64,
+    pub challenger_trial_index: Option<usize>,
+    pub challenger_scores: Vec<f64>,
+    pub challenger_median: Option<f64>,
+    pub challenger_spread: Option<f64>,
+    pub noise_threshold: f64,
+    pub seed_is_optimal: bool,
+    pub verdict: String,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +80,32 @@ pub struct SearchOutcome {
     pub winner_index: Option<usize>,
     pub elapsed_secs: f64,
     pub budget_exhausted: bool,
+    pub verification: Option<FinalistVerification>,
+}
+
+/// Compute the median of a non-empty slice of scores.
+pub fn median_f64(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        (sorted[mid - 1] + sorted[mid]) / 2.0
+    }
+}
+
+/// Compute the run-to-run spread (`max - min`) of a slice of scores.
+pub fn spread_f64(values: &[f64]) -> f64 {
+    if values.len() < 2 {
+        return 0.0;
+    }
+    let min = values.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    (max - min).max(0.0)
 }
 
 impl SearchOutcome {
@@ -160,7 +204,14 @@ pub fn run_search<M: Measurer>(
         best_idx: None,
         best_score: -1.0,
         budget_exhausted: false,
+        verification: None,
     };
+
+    // Seeded hill-climb mode: always measure the user's seed first, explore neighbours around
+    // best-so-far, and verify finalists with 3x median runs against measured run-to-run spread.
+    if let Some(seed_cfg) = opts.seed.clone() {
+        return run_seeded_hill_climb(runner, seed_cfg, model, usable_vram);
+    }
 
     // Base configuration sized from VRAM math so it fits cleanly without spilling.
     let mut base = CandidateConfig {
@@ -475,6 +526,321 @@ pub fn run_search<M: Measurer>(
     runner.finish()
 }
 
+fn run_seeded_hill_climb<M: Measurer>(
+    mut runner: SearchState<'_, M>,
+    seed_cfg: CandidateConfig,
+    model: &GgufInfo,
+    usable_vram: u64,
+) -> SearchOutcome {
+    let layers = model.block_count.max(1);
+    let per_layer_mib = estimate_per_layer_expert_mib(model);
+    let repeats = runner.opts.finalist_repeats.max(1);
+    // Reserve ~38% of budget for 3x median verification of seed + top challenger.
+    let explore_cap = if repeats > 1 {
+        runner.opts.budget.mul_f64(0.62)
+    } else {
+        runner.opts.budget
+    };
+
+    // 1. Always measure the user's seed first!
+    let seed_res = runner.try_candidate("seed", seed_cfg.clone(), false);
+    if !seed_res.succeeded() {
+        return runner.finish();
+    }
+    let seed_idx = 0usize;
+
+    // 2. Hill-climb around best-so-far
+    if model.is_moe {
+        // 2a. +/-1 and +/-2 ncmoe around best-so-far
+        let seed_n = seed_cfg.n_cpu_moe.unwrap_or(0);
+        for delta in [1u32, 2] {
+            if runner.out_of_budget() || runner.elapsed() >= explore_cap {
+                break;
+            }
+            let cand_n = (seed_n + delta).min(layers);
+            if cand_n == seed_n {
+                break;
+            }
+            let mut c = runner.best_config().unwrap_or_else(|| seed_cfg.clone());
+            c.n_cpu_moe = Some(cand_n);
+            let prev_best = runner.best_score;
+            let res = runner.try_candidate("hill-ncmoe-up", c, false);
+            if !res.succeeded() || res.score.unwrap_or(0.0) < prev_best * EARLY_STOP_RATIO {
+                break;
+            }
+        }
+        for delta in [1u32, 2] {
+            if runner.out_of_budget() || runner.elapsed() >= explore_cap {
+                break;
+            }
+            if seed_n < delta {
+                break;
+            }
+            let cand_n = seed_n - delta;
+            let mut c = runner.best_config().unwrap_or_else(|| seed_cfg.clone());
+            c.n_cpu_moe = Some(cand_n);
+            let prev_best = runner.best_score;
+            let res = runner.try_candidate("hill-ncmoe-down", c, true);
+            if !res.succeeded() || res.score.unwrap_or(0.0) < prev_best * EARLY_STOP_RATIO {
+                break;
+            }
+        }
+
+        // 2b. Cache sizes 1536 / 2048 / 2560 within margin using VRAM-neutral layer trade
+        let max_cache = ((usable_vram as f64) * 0.75) as u32;
+        for target_cache in [2560u32, 1536, 2048] {
+            if target_cache > max_cache.max(2048)
+                || runner.out_of_budget()
+                || runner.elapsed() >= explore_cap
+            {
+                break;
+            }
+            let cur = runner.best_config().unwrap_or_else(|| seed_cfg.clone());
+            let cur_cache = cur.moe_cache_mib.unwrap_or(0);
+            let cur_n = cur.n_cpu_moe.unwrap_or(0);
+            if target_cache == cur_cache {
+                continue;
+            }
+
+            if target_cache > cur_cache {
+                let delta = vram_neutral_layer_delta(target_cache - cur_cache, per_layer_mib);
+                let neutral_n = (cur_n + delta).min(layers);
+
+                let mut neutral = cur.clone();
+                neutral.n_cpu_moe = Some(neutral_n);
+                neutral.moe_cache_mib = Some(target_cache);
+                let res = runner.try_candidate("hill-cache-trade", neutral, true);
+
+                if res.succeeded()
+                    && neutral_n > cur_n
+                    && !runner.out_of_budget()
+                    && runner.elapsed() < explore_cap
+                {
+                    let mut tighter = cur.clone();
+                    tighter.n_cpu_moe = Some(neutral_n - 1);
+                    tighter.moe_cache_mib = Some(target_cache);
+                    runner.try_candidate("hill-cache-tight", tighter, true);
+                }
+            } else {
+                // Decreasing cache frees VRAM: try VRAM-neutral downward ncmoe trade
+                let freed = cur_cache - target_cache;
+                let delta_down = ((freed as f64) / per_layer_mib).floor() as u32;
+                let mut traded = cur.clone();
+                traded.n_cpu_moe = Some(cur_n.saturating_sub(delta_down));
+                traded.moe_cache_mib = Some(target_cache);
+                runner.try_candidate("hill-cache-trade", traded, true);
+            }
+        }
+    }
+
+    // 2c. -ub 1024 / 2048 / 4096 around best-so-far
+    for ub in [4096u32, 1024, 2048] {
+        if runner.out_of_budget() || runner.elapsed() >= explore_cap {
+            break;
+        }
+        if let Some(mut c) = runner.best_config() {
+            if c.ubatch_size == ub {
+                continue;
+            }
+            c.ubatch_size = ub;
+            c.batch_size = c.batch_size.max(ub);
+            runner.try_candidate("hill-ubatch", c, true);
+        }
+    }
+
+    // 2d. spec=ngram on/off on current best
+    if !runner.out_of_budget() && runner.elapsed() < explore_cap {
+        if let Some(mut c) = runner.best_config() {
+            c.spec_ngram_mod = !c.spec_ngram_mod;
+            runner.try_candidate("hill-spec", c, false);
+        }
+    }
+
+    // 2e. GGML_OP_OFFLOAD_MIN_BATCH when experts are in RAM
+    if model.is_moe {
+        let experts_in_ram = runner.best_config().and_then(|c| c.n_cpu_moe).unwrap_or(0) > 0;
+        if experts_in_ram {
+            for min_batch in [64u32, 128, 32] {
+                if runner.out_of_budget() || runner.elapsed() >= explore_cap {
+                    break;
+                }
+                if let Some(mut c) = runner.best_config() {
+                    if c.op_offload_min_batch == Some(min_batch) {
+                        continue;
+                    }
+                    let prev_best = runner.best_score;
+                    c.op_offload_min_batch = Some(min_batch);
+                    let res = runner.try_candidate("hill-min-batch", c, false);
+                    if min_batch != 64
+                        && (!res.succeeded()
+                            || res.score.unwrap_or(0.0) < prev_best * EARLY_STOP_RATIO)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Noise-aware 3x median finalist verification
+    // Find best non-seed challenger that succeeded
+    let challenger_idx = runner
+        .trials
+        .iter()
+        .enumerate()
+        .filter(|(idx, t)| *idx != seed_idx && t.succeeded())
+        .max_by(|(_, a), (_, b)| a.score.unwrap_or(-1.0).total_cmp(&b.score.unwrap_or(-1.0)))
+        .map(|(idx, _)| idx);
+
+    let seed_initial_score = runner.trials[seed_idx].score.unwrap_or(0.0);
+    let seed_initial_metrics = runner.trials[seed_idx].metrics.clone();
+
+    // Always collect up to `repeats` runs for seed, and for the top challenger if it beat seed
+    let mut seed_runs: Vec<(f64, Metrics)> = Vec::new();
+    if let Some(m) = seed_initial_metrics {
+        seed_runs.push((seed_initial_score, m));
+    }
+    let extra_needed = repeats.saturating_sub(1);
+    for rep in 2..=repeats {
+        if runner.out_of_budget() {
+            break;
+        }
+        if runner.opts.verbose {
+            eprintln!("[verify seed {rep}/{repeats}] {}", seed_cfg.short_summary());
+        }
+        if let Ok(m) = runner.measurer.measure(&seed_cfg) {
+            let s = compute_score(&m, runner.opts.score_mode);
+            if runner.opts.verbose {
+                eprintln!(
+                    "  -> OK: pp={:.1} tok/s, gen={:.1} tok/s, score={:.2}",
+                    m.cold_pp_tps, m.gen_tps, s
+                );
+            }
+            seed_runs.push((s, m));
+        }
+    }
+
+    let seed_scores: Vec<f64> = seed_runs.iter().map(|(s, _)| *s).collect();
+    let seed_median = median_f64(&seed_scores);
+    let seed_spread = spread_f64(&seed_scores);
+
+    // Update seed trial with median run metrics/score
+    if let Some((med_s, med_m)) = pick_median_run(&seed_runs) {
+        runner.trials[seed_idx].score = Some(med_s);
+        runner.trials[seed_idx].metrics = Some(med_m);
+    }
+
+    let mut challenger_scores = Vec::new();
+    let mut challenger_median = None;
+    let mut challenger_spread = None;
+    let mut verified_challenger_trial_index = None;
+    let mut seed_is_optimal = true;
+    let mut final_winner_idx = seed_idx;
+
+    if let Some(c_idx) = challenger_idx {
+        let c_cfg = runner.trials[c_idx].config.clone();
+        let c_init_score = runner.trials[c_idx].score.unwrap_or(0.0);
+        let c_init_metrics = runner.trials[c_idx].metrics.clone();
+        verified_challenger_trial_index = Some(runner.trials[c_idx].trial_index);
+
+        let mut c_runs: Vec<(f64, Metrics)> = Vec::new();
+        if let Some(m) = c_init_metrics {
+            c_runs.push((c_init_score, m));
+        }
+        // Only spend extra repeat runs on the challenger if it actually beat the seed's initial run
+        if c_init_score > seed_initial_score && extra_needed > 0 {
+            for rep in 2..=repeats {
+                if runner.out_of_budget() {
+                    break;
+                }
+                if runner.opts.verbose {
+                    eprintln!(
+                        "[verify challenger #{} {rep}/{repeats}] {}",
+                        runner.trials[c_idx].trial_index,
+                        c_cfg.short_summary()
+                    );
+                }
+                if let Ok(m) = runner.measurer.measure(&c_cfg) {
+                    let s = compute_score(&m, runner.opts.score_mode);
+                    if runner.opts.verbose {
+                        eprintln!(
+                            "  -> OK: pp={:.1} tok/s, gen={:.1} tok/s, score={:.2}",
+                            m.cold_pp_tps, m.gen_tps, s
+                        );
+                    }
+                    c_runs.push((s, m));
+                }
+            }
+        }
+
+        challenger_scores = c_runs.iter().map(|(s, _)| *s).collect();
+        let c_med = median_f64(&challenger_scores);
+        let c_spr = spread_f64(&challenger_scores);
+        challenger_median = Some(c_med);
+        challenger_spread = Some(c_spr);
+
+        if let Some((med_s, med_m)) = pick_median_run(&c_runs) {
+            runner.trials[c_idx].score = Some(med_s);
+            runner.trials[c_idx].metrics = Some(med_m);
+        }
+
+        let noise_threshold = seed_spread.max(c_spr);
+        if c_med > seed_median + noise_threshold {
+            seed_is_optimal = false;
+            final_winner_idx = c_idx;
+        }
+    }
+
+    let noise_threshold = seed_spread.max(challenger_spread.unwrap_or(0.0));
+    let verdict = if seed_is_optimal {
+        if let Some(c_med) = challenger_median {
+            let delta = c_med - seed_median;
+            format!(
+                "seed is already optimal (best challenger median {c_med:.2} vs seed median {seed_median:.2}, delta {delta:+.2} <= spread {noise_threshold:.2})"
+            )
+        } else {
+            format!(
+                "seed is already optimal (seed median {seed_median:.2}, spread {seed_spread:.2})"
+            )
+        }
+    } else {
+        let c_med = challenger_median.unwrap_or(seed_median);
+        let delta = c_med - seed_median;
+        format!(
+            "new winner beats seed median ({c_med:.2} vs {seed_median:.2}, delta +{delta:.2} > spread {noise_threshold:.2})"
+        )
+    };
+
+    runner.best_idx = Some(final_winner_idx);
+    runner.best_score = runner.trials[final_winner_idx].score.unwrap_or(seed_median);
+    runner.verification = Some(FinalistVerification {
+        seed_scores,
+        seed_median,
+        seed_spread,
+        challenger_trial_index: verified_challenger_trial_index,
+        challenger_scores,
+        challenger_median,
+        challenger_spread,
+        noise_threshold,
+        seed_is_optimal,
+        verdict,
+    });
+
+    runner.finish()
+}
+
+fn pick_median_run(runs: &[(f64, Metrics)]) -> Option<(f64, Metrics)> {
+    if runs.is_empty() {
+        return None;
+    }
+    let mut indexed: Vec<(usize, f64)> =
+        runs.iter().enumerate().map(|(i, (s, _))| (i, *s)).collect();
+    indexed.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mid_idx = indexed[indexed.len() / 2].0;
+    let med_score = median_f64(&runs.iter().map(|(s, _)| *s).collect::<Vec<_>>());
+    Some((med_score, runs[mid_idx].1.clone()))
+}
+
 fn default_moe_cache_mib(usable_vram_mib: u64) -> u32 {
     if usable_vram_mib >= 4096 {
         1024
@@ -505,6 +871,7 @@ struct SearchState<'a, M: Measurer> {
     best_idx: Option<usize>,
     best_score: f64,
     budget_exhausted: bool,
+    verification: Option<FinalistVerification>,
 }
 
 impl<'a, M: Measurer> SearchState<'a, M> {
@@ -653,6 +1020,7 @@ impl<'a, M: Measurer> SearchState<'a, M> {
             winner_index: self.best_idx,
             elapsed_secs: self.start.elapsed().as_secs_f64(),
             budget_exhausted: self.budget_exhausted,
+            verification: self.verification,
         }
     }
 }
@@ -865,6 +1233,8 @@ mod tests {
             budget: Duration::from_secs(60),
             vram_margin_mib: 1024,
             verbose: false,
+            seed: None,
+            finalist_repeats: 1,
         };
 
         let outcome = run_search(&mut measurer, &model, &hw, &opts);
@@ -969,11 +1339,203 @@ mod tests {
             budget: Duration::from_secs(60),
             vram_margin_mib: 1024,
             verbose: false,
+            seed: None,
+            finalist_repeats: 1,
         };
 
         let outcome = run_search(&mut measurer, &dense_model, &hw, &opts);
         let winner = outcome.winner().expect("dense winner");
         assert!(winner.config.n_gpu_layers.unwrap() <= 24);
         assert!(winner.config.n_cpu_moe.is_none());
+    }
+
+    #[test]
+    fn median_and_spread_match_hand_calculation() {
+        assert!((median_f64(&[55.0, 53.0, 54.0]) - 54.0).abs() < 1e-9);
+        assert!((spread_f64(&[55.0, 53.0, 54.0]) - 2.0).abs() < 1e-9);
+        assert!((median_f64(&[10.0, 20.0]) - 15.0).abs() < 1e-9);
+        assert!((spread_f64(&[10.0]) - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn seeded_winner_is_never_below_seed() {
+        struct SeedIsBestMeasurer {
+            seed: CandidateConfig,
+        }
+        impl Measurer for SeedIsBestMeasurer {
+            fn measure(&mut self, cfg: &CandidateConfig) -> Result<Metrics, MeasurementFailure> {
+                let (pp, gen, append) = if cfg == &self.seed {
+                    (270.0, 26.0, 1150.0)
+                } else {
+                    (240.0, 22.0, 1350.0)
+                };
+                Ok(Metrics {
+                    cold_pp_tps: pp,
+                    gen_tps: gen,
+                    agent_append_ms: Some(append),
+                    agent_append_tokens: Some(64),
+                    agent_cached_tokens: Some(8000),
+                    free_vram_mib_loaded: Some(900),
+                    elapsed_secs: 0.05,
+                })
+            }
+        }
+
+        let seed = CandidateConfig::from_seed_args(
+            "--n-cpu-moe 34 --moe-cache-mib 2048 --load-mode none -fa on --spec-type ngram-mod -ub 2048 -b 4096",
+            16384,
+            true,
+        )
+        .unwrap();
+        let mut measurer = SeedIsBestMeasurer { seed: seed.clone() };
+        let opts = SearchOptions {
+            ctx_size: 16384,
+            score_mode: ScoreMode::Agent,
+            budget: Duration::from_secs(60),
+            vram_margin_mib: 600,
+            verbose: false,
+            seed: Some(seed.clone()),
+            finalist_repeats: 3,
+        };
+
+        let outcome = run_search(&mut measurer, &fake_moe_model_13gb(), &fake_hw_8gb(), &opts);
+        let winner = outcome.winner().expect("winner");
+        assert_eq!(winner.config, seed);
+        let ver = outcome.verification.as_ref().expect("verification");
+        assert!(ver.seed_is_optimal);
+        assert!(ver.verdict.contains("seed is already optimal"));
+        assert_eq!(ver.seed_scores.len(), 3);
+    }
+
+    #[test]
+    fn noise_level_gains_are_not_declared_wins() {
+        // Seed has run-to-run noise: gen_tps cycles [25.0, 27.0, 23.0] -> large spread.
+        // Challenger (ncmoe=35) is only +0.4 gen_tps better on average -> within seed's spread!
+        // Must keep seed and report "seed is already optimal".
+        struct NoisyMeasurer {
+            seed: CandidateConfig,
+            seed_call: usize,
+            challenger_call: usize,
+        }
+        impl Measurer for NoisyMeasurer {
+            fn measure(&mut self, cfg: &CandidateConfig) -> Result<Metrics, MeasurementFailure> {
+                let gen = if cfg == &self.seed {
+                    let seq = [25.0, 27.0, 23.0];
+                    let g = seq[self.seed_call % seq.len()];
+                    self.seed_call += 1;
+                    g
+                } else if cfg.n_cpu_moe == Some(35) && cfg.moe_cache_mib == Some(2048) {
+                    let seq = [25.4, 25.6, 25.2];
+                    let g = seq[self.challenger_call % seq.len()];
+                    self.challenger_call += 1;
+                    g
+                } else {
+                    20.0
+                };
+                Ok(Metrics {
+                    cold_pp_tps: 268.0,
+                    gen_tps: gen,
+                    agent_append_ms: Some(1180.0),
+                    agent_append_tokens: Some(64),
+                    agent_cached_tokens: Some(8000),
+                    free_vram_mib_loaded: Some(900),
+                    elapsed_secs: 0.05,
+                })
+            }
+        }
+
+        let seed = CandidateConfig::from_seed_args(
+            "--n-cpu-moe 34 --moe-cache-mib 2048 --load-mode none -fa on --spec-type ngram-mod -ub 2048 -b 4096",
+            16384,
+            true,
+        )
+        .unwrap();
+        let mut measurer = NoisyMeasurer {
+            seed: seed.clone(),
+            seed_call: 0,
+            challenger_call: 0,
+        };
+        let opts = SearchOptions {
+            ctx_size: 16384,
+            score_mode: ScoreMode::Agent,
+            budget: Duration::from_secs(60),
+            vram_margin_mib: 600,
+            verbose: false,
+            seed: Some(seed.clone()),
+            finalist_repeats: 3,
+        };
+
+        let outcome = run_search(&mut measurer, &fake_moe_model_13gb(), &fake_hw_8gb(), &opts);
+        let winner = outcome.winner().expect("winner");
+        let ver = outcome.verification.as_ref().expect("verification");
+
+        assert_eq!(ver.seed_scores.len(), 3);
+        assert_eq!(ver.challenger_scores.len(), 3);
+        // Challenger median is slightly higher than seed median, but delta <= noise_threshold
+        assert!(ver.challenger_median.unwrap() > ver.seed_median);
+        assert!(ver.challenger_median.unwrap() - ver.seed_median <= ver.noise_threshold);
+        assert!(ver.seed_is_optimal);
+        assert!(ver.verdict.contains("seed is already optimal"));
+        assert_eq!(winner.config, seed);
+    }
+
+    #[test]
+    fn clear_gain_above_noise_spread_is_declared_winner() {
+        struct ClearGainMeasurer {
+            seed: CandidateConfig,
+            seed_call: usize,
+        }
+        impl Measurer for ClearGainMeasurer {
+            fn measure(&mut self, cfg: &CandidateConfig) -> Result<Metrics, MeasurementFailure> {
+                let (pp, gen, append) = if cfg == &self.seed {
+                    let seq = [25.0, 25.2, 24.8]; // tiny spread
+                    let g = seq[self.seed_call % seq.len()];
+                    self.seed_call += 1;
+                    (268.0, g, 1180.0)
+                } else if cfg.moe_cache_mib == Some(2560) && cfg.n_cpu_moe == Some(35) {
+                    (280.0, 29.0, 1000.0) // clear real gain well above spread
+                } else {
+                    (240.0, 22.0, 1300.0)
+                };
+                Ok(Metrics {
+                    cold_pp_tps: pp,
+                    gen_tps: gen,
+                    agent_append_ms: Some(append),
+                    agent_append_tokens: Some(64),
+                    agent_cached_tokens: Some(8000),
+                    free_vram_mib_loaded: Some(800),
+                    elapsed_secs: 0.05,
+                })
+            }
+        }
+
+        let seed = CandidateConfig::from_seed_args(
+            "--n-cpu-moe 34 --moe-cache-mib 2048 --load-mode none -fa on --spec-type ngram-mod -ub 2048 -b 4096",
+            16384,
+            true,
+        )
+        .unwrap();
+        let mut measurer = ClearGainMeasurer {
+            seed: seed.clone(),
+            seed_call: 0,
+        };
+        let opts = SearchOptions {
+            ctx_size: 16384,
+            score_mode: ScoreMode::Agent,
+            budget: Duration::from_secs(60),
+            vram_margin_mib: 600,
+            verbose: false,
+            seed: Some(seed),
+            finalist_repeats: 3,
+        };
+
+        let outcome = run_search(&mut measurer, &fake_moe_model_13gb(), &fake_hw_8gb(), &opts);
+        let winner = outcome.winner().expect("winner");
+        let ver = outcome.verification.as_ref().expect("verification");
+
+        assert!(!ver.seed_is_optimal);
+        assert_eq!(winner.config.moe_cache_mib, Some(2560));
+        assert_eq!(winner.config.n_cpu_moe, Some(35));
+        assert!(ver.challenger_median.unwrap() > ver.seed_median + ver.noise_threshold);
     }
 }
