@@ -75,6 +75,35 @@ llama-autotune bench \
   -- --n-cpu-moe 34 --moe-cache-mib 2048 --load-mode none -fa on -b 4096 -ub 2048
 ```
 
+### 4. On-demand batch sweep (`sweep`)
+
+`sweep` runs **only when you invoke it** (it never creates scheduled tasks, background services, or startup entries). It discovers every `.gguf` model in the provided files/directories (for multi-part splits, only `-00001-of-*.gguf` is selected) and tunes each `(model x context size)` pair, seeding from any existing saved profile:
+
+```bash
+llama-autotune sweep \
+  --server /path/to/llama-server \
+  --models /path/to/models-dir \
+  --ctx 16384,32768 \
+  --budget-per-run-secs 900 \
+  --repeats 5
+```
+
+Useful sweep flags:
+- `--recheck`: Re-measures saved winners and keeps them unless a neighbour beats them under the non-overlapping / median-vs-spread rule.
+- `--busy-file /path/to/status.json`: Optional generic guard; skips a run if the JSON file's top-level `"phase"` is `"testing"`. Competing `llama-server` or `magnitude` processes are also checked before every run.
+- **Ctrl+C resume**: Pressing Ctrl+C stops the active `llama-server` cleanly and saves progress to `sweep-state.json` in your profile directory so the next `sweep` resumes where it left off.
+- `--json`: Prints the full sweep summary as JSON.
+
+### 5. Apply saved MoE profiles (`apply`)
+
+Explicitly merge saved MoE profiles for a chosen context size (default `32768`) into a Ruvo `settings.json` file. All unrelated keys are preserved, and a timestamped `.bak` copy is written first:
+
+```bash
+llama-autotune apply \
+  --ruvo-settings /path/to/data/settings.json \
+  --ctx 32768
+```
+
 ## How the Search Works
 
 `llama-autotune` uses a staged, budget-aware coordinate-descent search rather than an exhaustive grid:
