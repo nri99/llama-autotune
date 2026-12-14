@@ -17,6 +17,7 @@ pub enum FailureKind {
     ProcessCrashed,
     Timeout,
     HttpError,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -929,6 +930,10 @@ impl<'a, M: Measurer> SearchState<'a, M> {
     }
 
     fn out_of_budget(&mut self) -> bool {
+        if crate::sweep::is_cancelled() {
+            self.budget_exhausted = true;
+            return true;
+        }
         if self.start.elapsed() >= self.opts.budget {
             self.budget_exhausted = true;
             true

@@ -24,6 +24,7 @@ struct ServerGuard {
 
 impl ServerGuard {
     fn new(child: Child) -> Self {
+        crate::sweep::set_active_child_pid(Some(child.id()));
         Self { child }
     }
 
@@ -34,6 +35,7 @@ impl ServerGuard {
 
 impl Drop for ServerGuard {
     fn drop(&mut self) {
+        crate::sweep::set_active_child_pid(None);
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -129,6 +131,13 @@ impl LlamaServerRunner {
 
         let health_deadline = Instant::now() + self.opts.startup_timeout;
         loop {
+            if crate::sweep::is_cancelled() {
+                return Err(MeasurementFailure {
+                    kind: FailureKind::Cancelled,
+                    message: "cancelled by user (Ctrl+C)".into(),
+                    elapsed_secs: started.elapsed().as_secs_f64(),
+                });
+            }
             if let Ok(Some(status)) = guard.try_wait() {
                 let tail = collect_stderr_tail(&stderr_lines);
                 let kind = classify_failure(&tail);

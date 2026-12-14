@@ -1,3 +1,4 @@
+pub mod apply;
 pub mod config;
 pub mod gguf;
 pub mod hardware;
@@ -6,3 +7,4 @@ pub mod profile;
 pub mod runner;
 pub mod scoring;
 pub mod search;
+pub mod sweep;

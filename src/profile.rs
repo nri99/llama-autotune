@@ -14,6 +14,8 @@ use crate::scoring::{Metrics, ScoreMode};
 pub struct SavedProfile {
     pub profile_id: String,
     pub model_name: String,
+    #[serde(default)]
+    pub model_file_stem: Option<String>,
     pub model_file_hash: String,
     pub model_architecture: String,
     pub is_moe: bool,
@@ -175,6 +177,7 @@ mod tests {
         let profile = SavedProfile {
             profile_id: "qwen3-moe-35b-01234567--amd-radeon-rx-6650-xt--c16384".into(),
             model_name: "Qwen3-MoE 35B".into(),
+            model_file_stem: Some("Qwen3-MoE-35B".into()),
             model_file_hash: "0123456789abcdef".into(),
             model_architecture: "qwen3moe".into(),
             is_moe: true,

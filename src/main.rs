@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
+use llama_autotune::apply::apply_to_ruvo_settings;
 use llama_autotune::config::CandidateConfig;
 use llama_autotune::gguf::inspect_gguf;
 use llama_autotune::hardware::detect_hardware;
@@ -19,6 +20,10 @@ use llama_autotune::runner::{
 };
 use llama_autotune::scoring::{compute_score, ScoreMode};
 use llama_autotune::search::{estimate_per_layer_expert_mib, run_search, SearchOptions};
+use llama_autotune::sweep::{
+    check_system_busy, discover_models, format_sweep_table, install_ctrlc_handler, is_cancelled,
+    SweepEntryReport, SweepEntryStatus, SweepJsonReport, SweepState,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -144,9 +149,76 @@ enum Commands {
         #[arg(last = true)]
         extra_args: Vec<String>,
     },
+
+    /// On-demand batch tune across one or more GGUF models/directories and context sizes
+    Sweep {
+        /// Path to llama-server (or llama-bench) executable
+        #[arg(long, alias = "llama-server", alias = "binary")]
+        server: PathBuf,
+
+        /// One or more GGUF files or directories containing GGUF models
+        #[arg(long, required = true, num_args = 1..)]
+        models: Vec<PathBuf>,
+
+        /// Context sizes to sweep (comma-separated, e.g. 16384,32768)
+        #[arg(long = "ctx", value_delimiter = ',', default_values_t = vec![16384u32, 32768u32])]
+        ctx_sizes: Vec<u32>,
+
+        /// Time budget per (model x ctx) run in seconds
+        #[arg(long, default_value_t = 900)]
+        budget_per_run_secs: u64,
+
+        /// Number of repeat measurements per finalist for median verification (default: 5)
+        #[arg(long, default_value_t = 5)]
+        repeats: usize,
+
+        /// Scoring profile: agent (default), chat, or bulk
+        #[arg(long, value_enum, default_value_t = ScoreMode::Agent)]
+        score: ScoreMode,
+
+        /// Minimum free VRAM safety margin in MiB (default: 1024)
+        #[arg(long, default_value_t = 1024)]
+        vram_margin_mib: u64,
+
+        /// Localhost port to bind llama-server during benchmarking
+        #[arg(long, default_value_t = 18111)]
+        port: u16,
+
+        /// Target cached context size (tokens) for the agent append test
+        #[arg(long, default_value_t = 8192)]
+        agent_context: u32,
+
+        /// Tokens to generate per measurement request
+        #[arg(long, default_value_t = 64)]
+        gen_tokens: u32,
+
+        /// Optional JSON status file; skips a run if its top-level "phase" is "testing"
+        #[arg(long)]
+        busy_file: Option<PathBuf>,
+
+        /// Re-measure saved winners and keep them only if they still win (ignores resume skips)
+        #[arg(long)]
+        recheck: bool,
+
+        /// Ignore any prior sweep resume state and start from the beginning
+        #[arg(long)]
+        no_resume: bool,
+    },
+
+    /// Explicitly apply saved MoE tuning profiles into a Ruvo settings.json file (creates .bak first)
+    Apply {
+        /// Path to Ruvo's data/settings.json file
+        #[arg(long)]
+        ruvo_settings: PathBuf,
+
+        /// Target context size whose saved profiles should be applied (default: 32768)
+        #[arg(long = "ctx", default_value_t = 32768)]
+        ctx_size: u32,
+    },
 }
 
 fn main() -> ExitCode {
+    install_ctrlc_handler();
     let cli = Cli::parse();
     let profile_dir = cli.profile_dir.unwrap_or_else(default_profile_dir);
 
@@ -301,12 +373,17 @@ fn main() -> ExitCode {
                             &hw.primary_gpu_name(),
                             win.config.ctx_size,
                         );
+                        let model_file_stem = model
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(ToOwned::to_owned);
                         let profile = SavedProfile {
                             profile_id,
                             model_name: gguf
                                 .name
                                 .clone()
                                 .unwrap_or_else(|| model_filename.to_string()),
+                            model_file_stem,
                             model_file_hash: gguf.file_hash.clone(),
                             model_architecture: gguf.architecture.clone(),
                             is_moe: gguf.is_moe,
@@ -546,5 +623,361 @@ fn main() -> ExitCode {
                 }
             }
         }
+
+        Commands::Sweep {
+            server,
+            models,
+            ctx_sizes,
+            budget_per_run_secs,
+            repeats,
+            score,
+            vram_margin_mib,
+            port,
+            agent_context,
+            gen_tokens,
+            busy_file,
+            recheck,
+            no_resume,
+        } => {
+            let discovered = match discover_models(&models) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("Error discovering models: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if discovered.is_empty() {
+                eprintln!("No GGUF models found in the provided --models paths.");
+                return ExitCode::FAILURE;
+            }
+
+            let hw = detect_hardware(&server);
+            let total_vram_mib = hw.primary_gpu().map(|g| g.total_vram_mib).unwrap_or(0);
+            let mut state = if no_resume || recheck {
+                SweepState::default()
+            } else {
+                SweepState::load(&profile_dir)
+            };
+
+            let total_jobs = discovered.len() * ctx_sizes.len();
+            let mut completed_jobs = 0usize;
+            let mut entries = Vec::new();
+            let mut interrupted = false;
+
+            if !cli.json {
+                println!(
+                    "Sweep: {} model(s) x {} ctx {:?} = {} run(s) | budget={}s/run | repeats={} | margin={} MiB\n",
+                    discovered.len(),
+                    ctx_sizes.len(),
+                    ctx_sizes,
+                    total_jobs,
+                    budget_per_run_secs,
+                    repeats,
+                    vram_margin_mib
+                );
+            }
+
+            'outer: for model_path in &discovered {
+                let model_filename = model_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("model.gguf");
+                let model_file_stem = model_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(ToOwned::to_owned);
+                let gguf = match inspect_gguf(model_path) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        for &ctx in &ctx_sizes {
+                            entries.push(SweepEntryReport {
+                                model_path: model_path.clone(),
+                                model_name: model_filename.to_string(),
+                                ctx_size: ctx,
+                                status: SweepEntryStatus::Failed,
+                                score: None,
+                                cold_pp_tps: None,
+                                gen_tps: None,
+                                command: None,
+                                profile_path: None,
+                                note: format!("GGUF error: {e}"),
+                            });
+                        }
+                        continue;
+                    }
+                };
+                let display_name = gguf
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| model_filename.to_string());
+
+                for &ctx_size in &ctx_sizes {
+                    if is_cancelled() {
+                        interrupted = true;
+                        break 'outer;
+                    }
+
+                    let profile_id =
+                        build_profile_id(&gguf, model_filename, &hw.primary_gpu_name(), ctx_size);
+                    let existing_profile_path = profile_dir.join(format!("{profile_id}.json"));
+                    let existing_profile = load_profile(&existing_profile_path).ok();
+
+                    // Resume skip if already completed in sweep-state.json (unless --recheck)
+                    if !recheck && state.is_completed(&profile_id) {
+                        completed_jobs += 1;
+                        if !cli.json {
+                            println!("[sweep] resuming: skipping already-completed {display_name} @ c={ctx_size}");
+                        }
+                        entries.push(SweepEntryReport {
+                            model_path: model_path.clone(),
+                            model_name: display_name.clone(),
+                            ctx_size,
+                            status: SweepEntryStatus::ResumedSkip,
+                            score: existing_profile.as_ref().map(|p| p.score),
+                            cold_pp_tps: existing_profile.as_ref().map(|p| p.metrics.cold_pp_tps),
+                            gen_tps: existing_profile.as_ref().map(|p| p.metrics.gen_tps),
+                            command: existing_profile.as_ref().map(|p| p.command.clone()),
+                            profile_path: existing_profile
+                                .as_ref()
+                                .map(|_| existing_profile_path.clone()),
+                            note: "completed in prior sweep".into(),
+                        });
+                        continue;
+                    }
+
+                    // Safety check before each run: skip if busy file or competing process is active
+                    if let Some(reason) = check_system_busy(busy_file.as_deref()) {
+                        if !cli.json {
+                            eprintln!("[sweep] SKIPPING {display_name} @ c={ctx_size}: {reason}");
+                        }
+                        entries.push(SweepEntryReport {
+                            model_path: model_path.clone(),
+                            model_name: display_name.clone(),
+                            ctx_size,
+                            status: SweepEntryStatus::SkippedBusy,
+                            score: existing_profile.as_ref().map(|p| p.score),
+                            cold_pp_tps: existing_profile.as_ref().map(|p| p.metrics.cold_pp_tps),
+                            gen_tps: existing_profile.as_ref().map(|p| p.metrics.gen_tps),
+                            command: existing_profile.as_ref().map(|p| p.command.clone()),
+                            profile_path: existing_profile
+                                .as_ref()
+                                .map(|_| existing_profile_path.clone()),
+                            note: reason,
+                        });
+                        continue;
+                    }
+
+                    // Use existing saved profile as seed if present; otherwise unseeded VRAM-math start
+                    let seed = existing_profile.as_ref().map(|p| {
+                        let mut cfg = p.winner.clone();
+                        cfg.ctx_size = ctx_size;
+                        cfg
+                    });
+
+                    if !cli.json {
+                        println!(
+                            "[sweep] running {display_name} @ c={ctx_size} ({})",
+                            if seed.is_some() {
+                                if recheck {
+                                    "recheck saved winner"
+                                } else {
+                                    "seeded from saved profile"
+                                }
+                            } else {
+                                "fresh VRAM-math start"
+                            }
+                        );
+                    }
+
+                    let search_opts = SearchOptions {
+                        ctx_size,
+                        score_mode: score,
+                        budget: Duration::from_secs(budget_per_run_secs),
+                        vram_margin_mib,
+                        verbose: !cli.json,
+                        seed,
+                        finalist_repeats: repeats,
+                    };
+                    let per_layer_expert_mib = if gguf.is_moe {
+                        estimate_per_layer_expert_mib(&gguf)
+                    } else {
+                        0.0
+                    };
+
+                    let outcome = if is_llama_bench_binary(&server) {
+                        let mut runner = LlamaBenchRunner {
+                            bench_path: server.clone(),
+                            model_path: model_path.clone(),
+                            prompt_tokens: 512,
+                            gen_tokens,
+                        };
+                        run_search(&mut runner, &gguf, &hw, &search_opts)
+                    } else {
+                        let mut runner = LlamaServerRunner::new(ServerRunnerOptions {
+                            server_path: server.clone(),
+                            model_path: model_path.clone(),
+                            port,
+                            total_vram_mib,
+                            vram_margin_mib,
+                            per_layer_expert_mib,
+                            startup_timeout: Duration::from_secs(120),
+                            request_timeout: Duration::from_secs(180),
+                            agent_context_tokens: agent_context,
+                            gen_tokens,
+                        });
+                        run_search(&mut runner, &gguf, &hw, &search_opts)
+                    };
+
+                    if is_cancelled() {
+                        interrupted = true;
+                        entries.push(SweepEntryReport {
+                            model_path: model_path.clone(),
+                            model_name: display_name.clone(),
+                            ctx_size,
+                            status: SweepEntryStatus::Cancelled,
+                            score: None,
+                            cold_pp_tps: None,
+                            gen_tps: None,
+                            command: None,
+                            profile_path: None,
+                            note: "interrupted by Ctrl+C".into(),
+                        });
+                        break 'outer;
+                    }
+
+                    if let Some(win) = outcome.winner() {
+                        if let (Some(metrics), Some(win_score)) = (&win.metrics, win.score) {
+                            let command = win.config.format_command(&server, model_path);
+                            let profile = SavedProfile {
+                                profile_id: profile_id.clone(),
+                                model_name: display_name.clone(),
+                                model_file_stem: model_file_stem.clone(),
+                                model_file_hash: gguf.file_hash.clone(),
+                                model_architecture: gguf.architecture.clone(),
+                                is_moe: gguf.is_moe,
+                                gpu_name: hw.primary_gpu_name(),
+                                ctx_size: win.config.ctx_size,
+                                score_mode: score,
+                                score: win_score,
+                                server_flags: win.config.to_server_flags(),
+                                env_vars: win.config.env_vars(),
+                                command: command.clone(),
+                                winner: win.config.clone(),
+                                metrics: metrics.clone(),
+                                hardware: hw.clone(),
+                            };
+                            let saved_path = save_profile(&profile_dir, &profile).ok();
+
+                            let (status, note) = match &outcome.verification {
+                                Some(v) if v.seed_is_optimal => {
+                                    (SweepEntryStatus::KeptSeed, v.verdict.clone())
+                                }
+                                Some(v) => (SweepEntryStatus::Tuned, v.verdict.clone()),
+                                None => (SweepEntryStatus::Tuned, "tuned".into()),
+                            };
+
+                            state.mark_completed(profile_id);
+                            let _ = state.save(&profile_dir);
+                            completed_jobs += 1;
+
+                            entries.push(SweepEntryReport {
+                                model_path: model_path.clone(),
+                                model_name: display_name.clone(),
+                                ctx_size,
+                                status,
+                                score: Some(win_score),
+                                cold_pp_tps: Some(metrics.cold_pp_tps),
+                                gen_tps: Some(metrics.gen_tps),
+                                command: Some(command),
+                                profile_path: saved_path,
+                                note,
+                            });
+                            continue;
+                        }
+                    }
+
+                    entries.push(SweepEntryReport {
+                        model_path: model_path.clone(),
+                        model_name: display_name.clone(),
+                        ctx_size,
+                        status: SweepEntryStatus::Failed,
+                        score: None,
+                        cold_pp_tps: None,
+                        gen_tps: None,
+                        command: None,
+                        profile_path: None,
+                        note: "no candidate succeeded".into(),
+                    });
+                }
+            }
+
+            if !interrupted && completed_jobs == total_jobs {
+                SweepState::clear(&profile_dir);
+            } else {
+                let _ = state.save(&profile_dir);
+            }
+
+            if cli.json {
+                let report = SweepJsonReport {
+                    total_jobs,
+                    completed_jobs,
+                    interrupted,
+                    entries,
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!("\n{}", format_sweep_table(&entries));
+                if interrupted {
+                    println!(
+                        "Sweep interrupted ({completed_jobs}/{total_jobs} done). Re-run the same command to resume."
+                    );
+                }
+            }
+
+            if interrupted {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+
+        Commands::Apply {
+            ruvo_settings,
+            ctx_size,
+        } => match apply_to_ruvo_settings(&ruvo_settings, &profile_dir, ctx_size) {
+            Ok(report) => {
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                    );
+                } else {
+                    println!("Backup written: {}", report.backup_path.display());
+                    println!(
+                        "Updated {} with {} MoE profile(s) for ctx={}:",
+                        report.settings_path.display(),
+                        report.applied.len(),
+                        report.ctx_size
+                    );
+                    for entry in &report.applied {
+                        println!(
+                            "  {} -> cpuMoe={}, cacheMib={}",
+                            entry.model_stem, entry.cpu_moe, entry.cache_mib
+                        );
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!(
+                    "Error applying profiles to {}: {e}",
+                    ruvo_settings.display()
+                );
+                ExitCode::FAILURE
+            }
+        },
     }
 }
