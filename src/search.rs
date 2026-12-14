@@ -92,6 +92,15 @@ pub fn estimate_per_layer_expert_mib(model: &GgufInfo) -> f64 {
     (model_mib * (1.0 - MOE_NON_EXPERT_FRACTION)) / layers
 }
 
+/// Compute the VRAM-neutral increase in `--n-cpu-moe` required to offset an increase in
+/// `--moe-cache-mib`: `ceil(cache_increase_mib / per_layer_expert_mib)`.
+pub fn vram_neutral_layer_delta(cache_increase_mib: u32, per_layer_expert_mib: f64) -> u32 {
+    if cache_increase_mib == 0 || per_layer_expert_mib <= 0.0 {
+        return 0;
+    }
+    ((cache_increase_mib as f64) / per_layer_expert_mib).ceil() as u32
+}
+
 /// Estimate a safe initial `--n-cpu-moe` value from VRAM math so the first candidate fits
 /// cleanly in dedicated VRAM without spilling into shared system memory.
 ///
@@ -272,46 +281,57 @@ pub fn run_search<M: Measurer>(
                 }
             }
 
-            // Stage 1b: Tune --moe-cache-mib (only meaningful when experts are in RAM)
+            // Stage 1b: Tune --moe-cache-mib using VRAM-neutral layer trades
             let cache_stage_cap = runner.opts.budget.mul_f64(0.55);
+            let per_layer_mib = estimate_per_layer_expert_mib(model);
             if runner.best_config().and_then(|c| c.n_cpu_moe).unwrap_or(0) > 0 {
                 let max_cache = ((usable_vram as f64) * 0.70) as u32;
-                // Probe upward in cache size first (2048, 3072, 4096)
-                for cache_mib in [2048u32, 3072, 4096] {
-                    if cache_mib > max_cache.max(1024)
+                for target_cache in [2048u32, 2560, 3072, 4096] {
+                    if target_cache > max_cache.max(1024)
                         || runner.out_of_budget()
                         || runner.elapsed() >= cache_stage_cap
                     {
                         break;
                     }
-                    let mut c = runner.best_config().unwrap_or(base_for_probes.clone());
-                    c.moe_cache_mib = Some(cache_mib);
+                    let cur_best = runner.best_config().unwrap_or(base_for_probes.clone());
+                    let cur_cache = cur_best.moe_cache_mib.unwrap_or(0);
+                    let cur_n = cur_best.n_cpu_moe.unwrap_or(wn);
+                    if target_cache <= cur_cache {
+                        continue;
+                    }
+
+                    let delta = vram_neutral_layer_delta(target_cache - cur_cache, per_layer_mib);
+                    let neutral_n = (cur_n + delta).min(layers);
                     let prev_best = runner.best_score;
-                    let res = runner.try_candidate("moe-cache", c.clone(), true);
-                    if !res.succeeded() {
-                        // Trade +2 CPU MoE layers for this larger GPU MoE cache
-                        if let Some(n) = c.n_cpu_moe {
-                            if n + 2 <= layers
-                                && !runner.out_of_budget()
-                                && runner.elapsed() < cache_stage_cap
-                            {
-                                let mut traded = c.clone();
-                                traded.n_cpu_moe = Some(n + 2);
-                                let traded_res =
-                                    runner.try_candidate("moe-cache-tradeoff", traded, true);
-                                if !traded_res.succeeded()
-                                    || traded_res.score.unwrap_or(0.0)
-                                        < prev_best * EARLY_STOP_RATIO
-                                {
-                                    break;
-                                }
-                            } else {
-                                break;
-                            }
-                        } else {
-                            break;
+
+                    // 1) Try the VRAM-neutral (cur_n + delta, target_cache) first to avoid guaranteed spills
+                    let mut neutral = cur_best.clone();
+                    neutral.n_cpu_moe = Some(neutral_n);
+                    neutral.moe_cache_mib = Some(target_cache);
+                    let neutral_res = runner.try_candidate("moe-cache-tradeoff", neutral, true);
+
+                    let mut best_in_step = neutral_res.score.unwrap_or(0.0);
+                    let mut any_ok = neutral_res.succeeded();
+
+                    // 2) If VRAM-neutral succeeded and delta >= 2, also try one layer tighter (neutral_n - 1)
+                    //    since ceil() rounds up (e.g. 3.69 -> 4, so +3 often still fits cleanly).
+                    if neutral_res.succeeded()
+                        && delta >= 2
+                        && neutral_n > cur_n
+                        && !runner.out_of_budget()
+                        && runner.elapsed() < cache_stage_cap
+                    {
+                        let mut tighter = cur_best.clone();
+                        tighter.n_cpu_moe = Some(neutral_n - 1);
+                        tighter.moe_cache_mib = Some(target_cache);
+                        let tight_res = runner.try_candidate("moe-cache-tight", tighter, true);
+                        if tight_res.succeeded() {
+                            any_ok = true;
+                            best_in_step = best_in_step.max(tight_res.score.unwrap_or(0.0));
                         }
-                    } else if res.score.unwrap_or(0.0) < prev_best * EARLY_STOP_RATIO {
+                    }
+
+                    if !any_ok || best_in_step < prev_best * EARLY_STOP_RATIO {
                         break;
                     }
                 }
@@ -349,6 +369,10 @@ pub fn run_search<M: Measurer>(
     }
 
     // Stage 2: Batch sizes (-b, -ub) — test larger batches first (biggest PP win)
+    let mut best_batch_pair: (u32, u32) = runner
+        .best_config()
+        .map(|c| (c.batch_size, c.ubatch_size))
+        .unwrap_or((2048, 1024));
     let batch_pairs = [(4096, 2048), (4096, 1024), (2048, 512)];
     for (b, ub) in batch_pairs {
         if runner.out_of_budget() {
@@ -359,11 +383,12 @@ pub fn run_search<M: Measurer>(
             c.ubatch_size = ub;
             let prev_best = runner.best_score;
             let res = runner.try_candidate("batch-size", c, true);
-            if b == 4096
-                && ub == 1024
-                && (!res.succeeded() || res.score.unwrap_or(0.0) < prev_best * EARLY_STOP_RATIO)
-            {
-                // Smaller ubatch is already worse; skip 2048/512
+            if res.succeeded() && res.score.unwrap_or(0.0) > prev_best {
+                best_batch_pair = (b, ub);
+            }
+            // If (4096, 2048) already beat (2048, 1024), and (4096, 1024) is strictly worse,
+            // skip testing even smaller (2048, 512).
+            if b == 4096 && ub == 1024 && res.score.unwrap_or(0.0) < prev_best {
                 break;
             }
         }
@@ -377,7 +402,30 @@ pub fn run_search<M: Measurer>(
         }
     }
 
-    // Stage 4: Flash Attention & KV Cache Quantization
+    // Stage 4: GGML_OP_OFFLOAD_MIN_BATCH when MoE experts are in RAM
+    if model.is_moe {
+        let experts_in_ram = runner.best_config().and_then(|c| c.n_cpu_moe).unwrap_or(0) > 0;
+        if experts_in_ram {
+            for min_batch in [64u32, 128, 32, 256] {
+                if runner.out_of_budget() {
+                    break;
+                }
+                if let Some(mut c) = runner.best_config() {
+                    let prev_best = runner.best_score;
+                    c.op_offload_min_batch = Some(min_batch);
+                    let res = runner.try_candidate("offload-min-batch", c, false);
+                    if min_batch != 64
+                        && (!res.succeeded()
+                            || res.score.unwrap_or(0.0) < prev_best * EARLY_STOP_RATIO)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 5: KV Cache Quantization, Load Mode, and Flash Attention
     if let Some(best) = runner.best_config() {
         if !runner.out_of_budget() {
             let mut q8 = best.clone();
@@ -387,38 +435,40 @@ pub fn run_search<M: Measurer>(
             runner.try_candidate("kv-cache", q8, false);
         }
         if !runner.out_of_budget() {
+            if let Some(mut lm) = runner.best_config() {
+                lm.load_mode = match lm.load_mode {
+                    LoadMode::None => LoadMode::Mmap,
+                    LoadMode::Mmap => LoadMode::None,
+                };
+                runner.try_candidate("load-mode", lm, false);
+            }
+        }
+        if !runner.out_of_budget() {
             let mut fa_off = runner.best_config().unwrap_or(best);
             fa_off.flash_attn = FlashAttn::Off;
             fa_off.cache_type_k = KvCacheType::F16;
             fa_off.cache_type_v = KvCacheType::F16;
-            runner.try_candidate("flash-attn", fa_off, false);
+            runner.try_candidate("flash-attn", fa_off, true);
         }
     }
 
-    // Stage 5: GGML_OP_OFFLOAD_MIN_BATCH when MoE experts are in RAM
-    if model.is_moe {
-        let experts_in_ram = runner.best_config().and_then(|c| c.n_cpu_moe).unwrap_or(0) > 0;
-        if experts_in_ram {
-            for min_batch in [64u32, 128, 32, 256] {
-                if runner.out_of_budget() {
-                    break;
-                }
-                if let Some(mut c) = runner.best_config() {
-                    c.op_offload_min_batch = Some(min_batch);
-                    runner.try_candidate("offload-min-batch", c, false);
-                }
+    // Stage 6: Interaction re-check — ensure best -b/-ub and spec=ngram are verified
+    // against the final winner's (ncmoe, mcache, kv, minb) combination (deduplicated via `seen`).
+    if !runner.out_of_budget() {
+        if let Some(final_best) = runner.best_config() {
+            if (final_best.batch_size, final_best.ubatch_size) != best_batch_pair {
+                let mut recheck_batch = final_best.clone();
+                recheck_batch.batch_size = best_batch_pair.0;
+                recheck_batch.ubatch_size = best_batch_pair.1;
+                runner.try_candidate("recheck-batch", recheck_batch, true);
             }
         }
     }
-
-    // Stage 6: Load mode (none vs mmap)
     if !runner.out_of_budget() {
-        if let Some(mut c) = runner.best_config() {
-            c.load_mode = match c.load_mode {
-                LoadMode::None => LoadMode::Mmap,
-                LoadMode::Mmap => LoadMode::None,
-            };
-            runner.try_candidate("load-mode", c, false);
+        if let Some(final_best) = runner.best_config() {
+            let mut recheck_spec = final_best;
+            recheck_spec.spec_ngram_mod = !recheck_spec.spec_ngram_mod;
+            runner.try_candidate("recheck-spec", recheck_spec, false);
         }
     }
 
@@ -674,6 +724,22 @@ mod tests {
     }
 
     #[test]
+    fn vram_neutral_layer_delta_matches_hand_calculation() {
+        // per_layer = 277.16375 MiB (13043 MiB * 0.85 / 40 layers)
+        let per_layer = 277.16375;
+        // 1024 -> 2048 (+1024 MiB): 1024 / 277.16375 = 3.69456... -> ceil = 4
+        assert_eq!(vram_neutral_layer_delta(1024, per_layer), 4);
+        // 2048 -> 2560 (+512 MiB): 512 / 277.16375 = 1.84728... -> ceil = 2
+        assert_eq!(vram_neutral_layer_delta(512, per_layer), 2);
+        // 1024 -> 2560 (+1536 MiB): 1536 / 277.16375 = 5.54185... -> ceil = 6
+        assert_eq!(vram_neutral_layer_delta(1536, per_layer), 6);
+        // Exact multiple: 500 / 250.0 = 2.0 -> ceil = 2
+        assert_eq!(vram_neutral_layer_delta(500, 250.0), 2);
+        // Zero increase -> 0 layers
+        assert_eq!(vram_neutral_layer_delta(0, per_layer), 0);
+    }
+
+    #[test]
     fn perf_cliff_spill_detection_matches_hand_thresholds() {
         let reference = Metrics {
             cold_pp_tps: 250.0,
@@ -823,9 +889,24 @@ mod tests {
             "should have stopped downward probing after spill at 31"
         );
 
-        // 3. Verify search reached moe-cache tradeoff, batch-size, spec-decoding, kv-cache, and offload-min-batch
+        // 3. Verify VRAM-neutral trade tried both ncmoe=37 (33+4) and tight ncmoe=36 (33+3) for mcache=2048,
+        //    and also tried mcache=2560, then found batch-size, spec-decoding, kv-cache, and offload-min-batch.
+        assert!(outcome.trials.iter().any(|t| {
+            t.stage == "moe-cache-tradeoff"
+                && t.config.moe_cache_mib == Some(2048)
+                && t.config.n_cpu_moe == Some(37)
+        }));
+        assert!(outcome.trials.iter().any(|t| {
+            t.stage == "moe-cache-tight"
+                && t.config.moe_cache_mib == Some(2048)
+                && t.config.n_cpu_moe == Some(36)
+        }));
+        assert!(outcome
+            .trials
+            .iter()
+            .any(|t| t.config.moe_cache_mib == Some(2560)));
         assert_eq!(winner.config.moe_cache_mib, Some(2048));
-        assert_eq!(winner.config.n_cpu_moe, Some(35));
+        assert_eq!(winner.config.n_cpu_moe, Some(36));
         assert_eq!(winner.config.batch_size, 4096);
         assert_eq!(winner.config.ubatch_size, 2048);
         assert!(winner.config.spec_ngram_mod);
