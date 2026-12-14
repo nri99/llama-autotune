@@ -142,33 +142,35 @@ fn extract_adapter_instance(header_lower: &str) -> Option<String> {
 }
 
 /// Detect silent WDDM/Vulkan VRAM spill into shared system memory or dedicated VRAM margin violations.
+///
+/// Note: On Windows Vulkan with MoE CPU offloading (`--n-cpu-moe`), llama.cpp intentionally maps
+/// CPU-resident experts into `Vulkan_Host` (which Windows counts under `Shared Usage`) even when
+/// dedicated VRAM has plenty of free headroom. Therefore, shared memory growth is only classified
+/// as a VRAM spill when dedicated VRAM is simultaneously saturated (within `vram_margin_mib` of
+/// `total_vram_mib`).
 pub fn detect_memory_pressure(
     before: GpuMemoryUsage,
     after: GpuMemoryUsage,
     total_vram_mib: u64,
     vram_margin_mib: u64,
 ) -> Option<MemoryPressure> {
+    if total_vram_mib == 0 {
+        return None;
+    }
+
     let shared_delta_mib = after.shared_mib.saturating_sub(before.shared_mib);
     let free_dedicated_mib = total_vram_mib.saturating_sub(after.dedicated_mib);
 
-    // Large jump in shared GPU memory (>= 1024 MiB) is a clear spill regardless of reported VRAM.
-    if shared_delta_mib >= 1024 {
+    // When dedicated VRAM is saturated (at or past the safety margin) AND shared GPU memory
+    // jumped significantly, WDDM is spilling GPU allocations into system RAM.
+    if free_dedicated_mib <= vram_margin_mib && shared_delta_mib >= 384 {
         return Some(MemoryPressure::VramSpill {
             shared_delta_mib,
             dedicated_mib: after.dedicated_mib,
         });
     }
 
-    // Moderate jump in shared GPU memory (>= 384 MiB) while dedicated VRAM is within the safety
-    // margin of full capacity indicates WDDM spilling allocations into system RAM.
-    if shared_delta_mib >= 384 && total_vram_mib > 0 && free_dedicated_mib <= vram_margin_mib {
-        return Some(MemoryPressure::VramSpill {
-            shared_delta_mib,
-            dedicated_mib: after.dedicated_mib,
-        });
-    }
-
-    if total_vram_mib > 0 && vram_margin_mib > 0 && free_dedicated_mib < vram_margin_mib {
+    if vram_margin_mib > 0 && free_dedicated_mib < vram_margin_mib {
         return Some(MemoryPressure::VramMarginExceeded {
             free_dedicated_mib,
             required_margin_mib: vram_margin_mib,
@@ -341,12 +343,16 @@ Available devices:
             dedicated_mib: 800,
             shared_mib: 120,
         };
-        // Normal load: 6400 MiB dedicated (1776 MiB free >= 1024), +180 MiB shared -> OK
-        let normal = GpuMemoryUsage {
-            dedicated_mib: 6400,
-            shared_mib: 300,
+        // Normal load with Vulkan_Host CPU-resident MoE weights:
+        // 6200 MiB dedicated (1976 MiB free >= 1024), +9500 MiB shared -> NOT a spill
+        let normal_moe_host = GpuMemoryUsage {
+            dedicated_mib: 6200,
+            shared_mib: 9620,
         };
-        assert_eq!(detect_memory_pressure(before, normal, 8176, 1024), None);
+        assert_eq!(
+            detect_memory_pressure(before, normal_moe_host, 8176, 1024),
+            None
+        );
 
         // Spill: dedicated hits 7600 MiB (576 free <= 1024) and shared jumps +600 MiB
         let spilled = GpuMemoryUsage {
