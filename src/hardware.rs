@@ -135,6 +135,117 @@ pub fn parse_typeperf_gpu_memory(csv: &str) -> Option<GpuMemoryUsage> {
         })
 }
 
+/// Query aggregate GPU utilization percentage on Windows via `\GPU Engine(*)\Utilization Percentage`.
+/// Returns `None` on non-Windows or if the counter is unavailable.
+pub fn query_gpu_utilization_pct() -> Option<f64> {
+    #[cfg(windows)]
+    {
+        let output = Command::new("typeperf")
+            .args(["-sc", "1", r"\GPU Engine(*)\Utilization Percentage"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        parse_typeperf_gpu_utilization(&stdout)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Parse CSV output from `typeperf -sc 1 "\GPU Engine(*)\Utilization Percentage"`.
+/// Returns the maximum utilization across engine types (e.g. 3D, Compute, Copy) clamped to 0..=100.
+pub fn parse_typeperf_gpu_utilization(csv: &str) -> Option<f64> {
+    let mut header_cols: Option<Vec<String>> = None;
+    let mut value_cols: Option<Vec<String>> = None;
+
+    for raw_line in csv.lines() {
+        let line = raw_line.trim();
+        if !line.starts_with('"') {
+            continue;
+        }
+        let cols: Vec<String> = line
+            .split(',')
+            .map(|c| c.trim().trim_matches('"').to_string())
+            .collect();
+        if header_cols.is_none() {
+            if cols.first().map(|s| s.contains("PDH-CSV")).unwrap_or(false) {
+                header_cols = Some(cols);
+            }
+        } else {
+            value_cols = Some(cols);
+            break;
+        }
+    }
+
+    let headers = header_cols?;
+    let values = value_cols?;
+    if headers.len() != values.len() || headers.len() < 2 {
+        return None;
+    }
+
+    let mut by_engtype: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+    for (h, v) in headers.iter().skip(1).zip(values.iter().skip(1)) {
+        let val = v.parse::<f64>().ok().unwrap_or(0.0).max(0.0);
+        let hl = h.to_ascii_lowercase();
+        let eng = hl
+            .find("engtype_")
+            .map(|p| {
+                hl[p + 8..]
+                    .split([')', '\\', '_'])
+                    .next()
+                    .unwrap_or("other")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "other".to_string());
+        *by_engtype.entry(eng).or_insert(0.0) += val;
+    }
+
+    by_engtype
+        .into_values()
+        .reduce(f64::max)
+        .map(|v| v.min(100.0))
+}
+
+/// Return how many seconds the interactive user has been idle.
+/// On Windows, uses `GetLastInputInfo` + `GetTickCount`. Returns `None` on non-Windows.
+pub fn get_user_idle_secs() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct LastInputInfo {
+            cb_size: u32,
+            dw_time: u32,
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetLastInputInfo(plii: *mut LastInputInfo) -> i32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetTickCount() -> u32;
+        }
+        let mut lii = LastInputInfo {
+            cb_size: std::mem::size_of::<LastInputInfo>() as u32,
+            dw_time: 0,
+        };
+        let ok = unsafe { GetLastInputInfo(&mut lii) };
+        if ok == 0 {
+            return None;
+        }
+        let now = unsafe { GetTickCount() };
+        let elapsed_ms = now.wrapping_sub(lii.dw_time) as u64;
+        Some(elapsed_ms / 1000)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 fn extract_adapter_instance(header_lower: &str) -> Option<String> {
     let start = header_lower.find('(')?;
     let end = header_lower[start + 1..].find(')')?;
@@ -373,6 +484,17 @@ Available devices:
         let usage = parse_typeperf_gpu_memory(csv).expect("should parse typeperf CSV");
         assert_eq!(usage.dedicated_mib, 1024);
         assert_eq!(usage.shared_mib, 256);
+    }
+
+    #[test]
+    fn parses_typeperf_gpu_utilization_csv() {
+        let csv = r#"
+"(PDH-CSV 4.0)","\\HOST\GPU Engine(pid_100_luid_0x0_phys_0_eng_0_engtype_3D)\Utilization Percentage","\\HOST\GPU Engine(pid_200_luid_0x0_phys_0_eng_0_engtype_3D)\Utilization Percentage","\\HOST\GPU Engine(pid_100_luid_0x0_phys_0_eng_1_engtype_Copy)\Utilization Percentage"
+"12/14/2026 14:21:54.630","12.500000","15.000000","4.000000"
+"#;
+        // 3D total = 12.5 + 15.0 = 27.5%, Copy total = 4.0% -> max = 27.5%
+        let util = parse_typeperf_gpu_utilization(csv).expect("parse util");
+        assert!((util - 27.5).abs() < 1e-6);
     }
 
     #[test]

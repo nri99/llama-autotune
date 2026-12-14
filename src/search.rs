@@ -59,6 +59,10 @@ pub struct SearchOptions {
     pub seed: Option<CandidateConfig>,
     /// Number of measurements per finalist for median & noise-spread verification (default: 3).
     pub finalist_repeats: usize,
+    /// Optional wall-clock deadline (`Instant`) after which no new trial may start.
+    pub deadline: Option<Instant>,
+    /// Optional minimum user idle minutes (and external GPU <= 20%) checked before each trial.
+    pub require_idle_mins: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +86,8 @@ pub struct SearchOutcome {
     pub elapsed_secs: f64,
     pub budget_exhausted: bool,
     pub verification: Option<FinalistVerification>,
+    /// Non-empty if the search stopped early due to `--deadline` or `--require-idle-mins`.
+    pub stop_reason: Option<String>,
 }
 
 /// Compute the median of a non-empty slice of scores.
@@ -242,6 +248,8 @@ pub fn run_search<M: Measurer>(
         best_score: -1.0,
         budget_exhausted: false,
         verification: None,
+        stop_reason: None,
+        avg_trial_secs: 90,
     };
 
     // Seeded hill-climb mode: always measure the user's seed first, explore neighbours around
@@ -922,6 +930,8 @@ struct SearchState<'a, M: Measurer> {
     best_score: f64,
     budget_exhausted: bool,
     verification: Option<FinalistVerification>,
+    stop_reason: Option<String>,
+    avg_trial_secs: u64,
 }
 
 impl<'a, M: Measurer> SearchState<'a, M> {
@@ -932,6 +942,34 @@ impl<'a, M: Measurer> SearchState<'a, M> {
     fn out_of_budget(&mut self) -> bool {
         if crate::sweep::is_cancelled() {
             self.budget_exhausted = true;
+            if self.stop_reason.is_none() {
+                self.stop_reason = Some("cancelled by Ctrl+C".into());
+            }
+            return true;
+        }
+        if let Some(deadline) = self.opts.deadline {
+            let now = Instant::now();
+            if now >= deadline
+                || !crate::sweep::can_fit_before_deadline(
+                    deadline.saturating_duration_since(now),
+                    self.avg_trial_secs,
+                )
+            {
+                self.budget_exhausted = true;
+                if self.stop_reason.is_none() {
+                    self.stop_reason = Some(format!(
+                        "reached --deadline (insufficient time for ~{}s trial)",
+                        self.avg_trial_secs
+                    ));
+                }
+                return true;
+            }
+        }
+        if let Some(reason) = crate::sweep::check_idle_and_gpu(self.opts.require_idle_mins) {
+            self.budget_exhausted = true;
+            if self.stop_reason.is_none() {
+                self.stop_reason = Some(reason);
+            }
             return true;
         }
         if self.start.elapsed() >= self.opts.budget {
@@ -986,6 +1024,9 @@ impl<'a, M: Measurer> SearchState<'a, M> {
 
         match self.measurer.measure(&config) {
             Ok(metrics) => {
+                if metrics.elapsed_secs >= 10.0 {
+                    self.avg_trial_secs = (metrics.elapsed_secs.ceil() as u64).max(30);
+                }
                 if check_perf_spill {
                     if let Some(ref_metrics) = self.best_metrics() {
                         if is_perf_cliff_spill(&metrics, ref_metrics) {
@@ -1075,6 +1116,7 @@ impl<'a, M: Measurer> SearchState<'a, M> {
             elapsed_secs: self.start.elapsed().as_secs_f64(),
             budget_exhausted: self.budget_exhausted,
             verification: self.verification,
+            stop_reason: self.stop_reason,
         }
     }
 }
@@ -1093,6 +1135,8 @@ mod tests {
             file_hash: "abcdef0123456789".into(),
             architecture: "qwen35moe".into(),
             name: Some("Synthetic-MoE-35B".into()),
+            size_label: Some("35B-A3B".into()),
+            parameter_count: None,
             file_type: Some(12),
             block_count: 40,
             context_length: Some(32768),
@@ -1289,6 +1333,8 @@ mod tests {
             verbose: false,
             seed: None,
             finalist_repeats: 1,
+            deadline: None,
+            require_idle_mins: None,
         };
 
         let outcome = run_search(&mut measurer, &model, &hw, &opts);
@@ -1377,6 +1423,8 @@ mod tests {
             file_hash: "1122334455667788".into(),
             architecture: "llama".into(),
             name: Some("Synthetic-Dense-14B".into()),
+            size_label: Some("14B".into()),
+            parameter_count: None,
             file_type: Some(12),
             block_count: 32,
             context_length: Some(8192),
@@ -1395,6 +1443,8 @@ mod tests {
             verbose: false,
             seed: None,
             finalist_repeats: 1,
+            deadline: None,
+            require_idle_mins: None,
         };
 
         let outcome = run_search(&mut measurer, &dense_model, &hw, &opts);
@@ -1450,6 +1500,8 @@ mod tests {
             verbose: false,
             seed: Some(seed.clone()),
             finalist_repeats: 3,
+            deadline: None,
+            require_idle_mins: None,
         };
 
         let outcome = run_search(&mut measurer, &fake_moe_model_13gb(), &fake_hw_8gb(), &opts);
@@ -1517,6 +1569,8 @@ mod tests {
             verbose: false,
             seed: Some(seed.clone()),
             finalist_repeats: 3,
+            deadline: None,
+            require_idle_mins: None,
         };
 
         let outcome = run_search(&mut measurer, &fake_moe_model_13gb(), &fake_hw_8gb(), &opts);
@@ -1581,6 +1635,8 @@ mod tests {
             verbose: false,
             seed: Some(seed),
             finalist_repeats: 3,
+            deadline: None,
+            require_idle_mins: None,
         };
 
         let outcome = run_search(&mut measurer, &fake_moe_model_13gb(), &fake_hw_8gb(), &opts);
@@ -1677,6 +1733,8 @@ mod tests {
             verbose: false,
             seed: Some(seed),
             finalist_repeats: 3,
+            deadline: None,
+            require_idle_mins: None,
         };
 
         let outcome = run_search(&mut measurer, &fake_moe_model_13gb(), &fake_hw_8gb(), &opts);

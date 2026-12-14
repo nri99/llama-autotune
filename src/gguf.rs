@@ -17,6 +17,10 @@ pub struct GgufInfo {
     pub file_hash: String,
     pub architecture: String,
     pub name: Option<String>,
+    #[serde(default)]
+    pub size_label: Option<String>,
+    #[serde(default)]
+    pub parameter_count: Option<u64>,
     pub file_type: Option<u32>,
     pub block_count: u32,
     pub context_length: Option<u32>,
@@ -138,6 +142,16 @@ pub fn parse_gguf_header<R: Read + Seek>(
         .and_then(MetaValue::as_str)
         .map(ToOwned::to_owned);
 
+    let size_label = kv
+        .get("general.size_label")
+        .and_then(MetaValue::as_str)
+        .map(ToOwned::to_owned);
+
+    let parameter_count = kv.get("general.parameter_count").and_then(|v| match v {
+        MetaValue::U64(n) => Some(*n),
+        _ => None,
+    });
+
     let file_type = kv.get("general.file_type").and_then(MetaValue::as_u32);
 
     let get_arch_u32 = |suffix: &str| -> Option<u32> {
@@ -160,6 +174,8 @@ pub fn parse_gguf_header<R: Read + Seek>(
         file_hash,
         architecture,
         name,
+        size_label,
+        parameter_count,
         file_type,
         block_count,
         context_length,
@@ -173,7 +189,11 @@ pub fn parse_gguf_header<R: Read + Seek>(
 fn should_keep_key(key: &str) -> bool {
     matches!(
         key,
-        "general.architecture" | "general.name" | "general.file_type"
+        "general.architecture"
+            | "general.name"
+            | "general.size_label"
+            | "general.parameter_count"
+            | "general.file_type"
     ) || key.ends_with(".block_count")
         || key.ends_with(".context_length")
         || key.ends_with(".embedding_length")

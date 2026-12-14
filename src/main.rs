@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 
@@ -21,8 +21,11 @@ use llama_autotune::runner::{
 use llama_autotune::scoring::{compute_score, ScoreMode};
 use llama_autotune::search::{estimate_per_layer_expert_mib, run_search, SearchOptions};
 use llama_autotune::sweep::{
-    check_system_busy, discover_models, format_sweep_table, install_ctrlc_handler, is_cancelled,
-    SweepEntryReport, SweepEntryStatus, SweepJsonReport, SweepState,
+    append_nightly_log, can_fit_before_deadline, check_idle_and_gpu, check_system_busy,
+    current_local_clock, discover_models, format_nightly_summary_line, format_sweep_table,
+    install_ctrlc_handler, is_cancelled, parse_hhmm, seconds_until_deadline, select_largest_model,
+    total_multipart_gguf_bytes, GoalBookkeeping, SweepEntryReport, SweepEntryStatus, SweepGoal,
+    SweepJsonReport, SweepState,
 };
 
 #[derive(Parser, Debug)]
@@ -203,6 +206,18 @@ enum Commands {
         /// Ignore any prior sweep resume state and start from the beginning
         #[arg(long)]
         no_resume: bool,
+
+        /// Local wall-clock deadline (HH:MM, 24h) — never start a trial that can't finish before it
+        #[arg(long)]
+        deadline: Option<String>,
+
+        /// Require user to be idle N minutes (Windows) and external GPU <= 20% before each trial
+        #[arg(long)]
+        require_idle_mins: Option<u64>,
+
+        /// Goal spec, e.g. 'largest:15' (prioritize largest model until median gen >= 15 tok/s, then weekly recheck)
+        #[arg(long)]
+        goal: Option<String>,
     },
 
     /// Explicitly apply saved MoE tuning profiles into a Ruvo settings.json file (creates .bak first)
@@ -320,6 +335,8 @@ fn main() -> ExitCode {
                 verbose: !cli.json,
                 seed,
                 finalist_repeats,
+                deadline: None,
+                require_idle_mins: None,
             };
 
             let per_layer_expert_mib = if gguf.is_moe {
@@ -638,7 +655,39 @@ fn main() -> ExitCode {
             busy_file,
             recheck,
             no_resume,
+            deadline,
+            require_idle_mins,
+            goal,
         } => {
+            let clock = current_local_clock();
+            let nightly_log_file = format!("nightly-{}.log", clock.date_ymd);
+
+            let deadline_instant = match deadline {
+                Some(ref hhmm) => match parse_hhmm(hhmm) {
+                    Ok((th, tm)) => {
+                        let secs =
+                            seconds_until_deadline(clock.hour, clock.minute, clock.second, th, tm);
+                        Some(Instant::now() + Duration::from_secs(secs))
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+
+            let parsed_goal = match goal {
+                Some(ref g) => match SweepGoal::parse(g) {
+                    Ok(sg) => Some(sg),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+
             let discovered = match discover_models(&models) {
                 Ok(m) => m,
                 Err(e) => {
@@ -651,23 +700,54 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
 
+            let mut inspected: Vec<(PathBuf, llama_autotune::gguf::GgufInfo, u64)> = Vec::new();
+            for p in discovered {
+                match inspect_gguf(&p) {
+                    Ok(info) => {
+                        let total_bytes = total_multipart_gguf_bytes(&p);
+                        inspected.push((p, info, total_bytes));
+                    }
+                    Err(e) => {
+                        eprintln!("Skipping unreadable GGUF {}: {e}", p.display());
+                    }
+                }
+            }
+            if inspected.is_empty() {
+                eprintln!("No readable GGUF models found.");
+                return ExitCode::FAILURE;
+            }
+
+            let goal_model_path: Option<PathBuf> = if parsed_goal.is_some() {
+                if let Some(largest_idx) = select_largest_model(&inspected) {
+                    let largest = inspected.remove(largest_idx);
+                    let path_clone = largest.0.clone();
+                    inspected.insert(0, largest);
+                    Some(path_clone)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             let hw = detect_hardware(&server);
             let total_vram_mib = hw.primary_gpu().map(|g| g.total_vram_mib).unwrap_or(0);
-            let mut state = if no_resume || recheck {
+            let mut state = if no_resume {
                 SweepState::default()
             } else {
                 SweepState::load(&profile_dir)
             };
 
-            let total_jobs = discovered.len() * ctx_sizes.len();
+            let total_jobs = inspected.len() * ctx_sizes.len();
             let mut completed_jobs = 0usize;
             let mut entries = Vec::new();
             let mut interrupted = false;
 
             if !cli.json {
                 println!(
-                    "Sweep: {} model(s) x {} ctx {:?} = {} run(s) | budget={}s/run | repeats={} | margin={} MiB\n",
-                    discovered.len(),
+                    "Sweep ({}): {} model(s) x {} ctx {:?} = {} run(s) | budget={}s/run | repeats={} | margin={} MiB\n",
+                    clock.date_ymd,
+                    inspected.len(),
                     ctx_sizes.len(),
                     ctx_sizes,
                     total_jobs,
@@ -676,8 +756,21 @@ fn main() -> ExitCode {
                     vram_margin_mib
                 );
             }
+            let _ = append_nightly_log(
+                &profile_dir,
+                &nightly_log_file,
+                &format!(
+                    "=== Sweep start {} {:02}:{:02}:{:02} | {} model(s) x {:?} ===",
+                    clock.date_ymd,
+                    clock.hour,
+                    clock.minute,
+                    clock.second,
+                    inspected.len(),
+                    ctx_sizes
+                ),
+            );
 
-            'outer: for model_path in &discovered {
+            'outer: for (model_path, gguf, _) in &inspected {
                 let model_filename = model_path
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -686,30 +779,11 @@ fn main() -> ExitCode {
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .map(ToOwned::to_owned);
-                let gguf = match inspect_gguf(model_path) {
-                    Ok(g) => g,
-                    Err(e) => {
-                        for &ctx in &ctx_sizes {
-                            entries.push(SweepEntryReport {
-                                model_path: model_path.clone(),
-                                model_name: model_filename.to_string(),
-                                ctx_size: ctx,
-                                status: SweepEntryStatus::Failed,
-                                score: None,
-                                cold_pp_tps: None,
-                                gen_tps: None,
-                                command: None,
-                                profile_path: None,
-                                note: format!("GGUF error: {e}"),
-                            });
-                        }
-                        continue;
-                    }
-                };
                 let display_name = gguf
                     .name
                     .clone()
                     .unwrap_or_else(|| model_filename.to_string());
+                let is_goal_model = goal_model_path.as_ref() == Some(model_path);
 
                 for &ctx_size in &ctx_sizes {
                     if is_cancelled() {
@@ -717,13 +791,88 @@ fn main() -> ExitCode {
                         break 'outer;
                     }
 
+                    if let Some(dl) = deadline_instant {
+                        let rem = dl.saturating_duration_since(Instant::now());
+                        if !can_fit_before_deadline(rem, 90) {
+                            interrupted = true;
+                            let msg = "stopped cleanly at --deadline".to_string();
+                            if !cli.json {
+                                eprintln!("[sweep] {msg}");
+                            }
+                            let _ = append_nightly_log(&profile_dir, &nightly_log_file, &msg);
+                            break 'outer;
+                        }
+                    }
+
+                    if let Some(reason) = check_idle_and_gpu(require_idle_mins) {
+                        interrupted = true;
+                        let msg = format!("stopping for the night: {reason}");
+                        if !cli.json {
+                            eprintln!("[sweep] {msg}");
+                        }
+                        let _ = append_nightly_log(&profile_dir, &nightly_log_file, &msg);
+                        break 'outer;
+                    }
+
                     let profile_id =
-                        build_profile_id(&gguf, model_filename, &hw.primary_gpu_name(), ctx_size);
+                        build_profile_id(gguf, model_filename, &hw.primary_gpu_name(), ctx_size);
                     let existing_profile_path = profile_dir.join(format!("{profile_id}.json"));
                     let existing_profile = load_profile(&existing_profile_path).ok();
 
-                    // Resume skip if already completed in sweep-state.json (unless --recheck)
-                    if !recheck && state.is_completed(&profile_id) {
+                    let mut force_goal_run = false;
+                    if is_goal_model {
+                        if let Some(sg) = parsed_goal {
+                            let bk = state.goal.get_or_insert_with(|| GoalBookkeeping {
+                                model_key: profile_id.clone(),
+                                model_name: display_name.clone(),
+                                ctx_size,
+                                target_gen_tps: sg.target_gen_tps,
+                                goal_reached: false,
+                                best_gen_tps: existing_profile
+                                    .as_ref()
+                                    .map(|p| p.metrics.gen_tps)
+                                    .unwrap_or(0.0),
+                                winning_command: existing_profile
+                                    .as_ref()
+                                    .map(|p| p.command.clone()),
+                                last_recheck_date: None,
+                                last_recheck_epoch_day: None,
+                            });
+                            if bk.model_key == profile_id && !recheck {
+                                if !bk.should_run_tonight(clock.epoch_day) {
+                                    completed_jobs += 1;
+                                    let note = format!(
+                                        "goal reached ({:.1} >= {:.0} tok/s; weekly recheck not due)",
+                                        bk.best_gen_tps, bk.target_gen_tps
+                                    );
+                                    if !cli.json {
+                                        println!("[sweep] {display_name} @ c={ctx_size}: {note}");
+                                    }
+                                    entries.push(SweepEntryReport {
+                                        model_path: model_path.clone(),
+                                        model_name: display_name.clone(),
+                                        ctx_size,
+                                        status: SweepEntryStatus::ResumedSkip,
+                                        score: existing_profile.as_ref().map(|p| p.score),
+                                        cold_pp_tps: existing_profile
+                                            .as_ref()
+                                            .map(|p| p.metrics.cold_pp_tps),
+                                        gen_tps: Some(bk.best_gen_tps),
+                                        command: bk.winning_command.clone(),
+                                        profile_path: existing_profile
+                                            .as_ref()
+                                            .map(|_| existing_profile_path.clone()),
+                                        note,
+                                    });
+                                    continue;
+                                } else {
+                                    force_goal_run = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if !recheck && !force_goal_run && state.is_completed(&profile_id) {
                         completed_jobs += 1;
                         if !cli.json {
                             println!("[sweep] resuming: skipping already-completed {display_name} @ c={ctx_size}");
@@ -745,11 +894,15 @@ fn main() -> ExitCode {
                         continue;
                     }
 
-                    // Safety check before each run: skip if busy file or competing process is active
                     if let Some(reason) = check_system_busy(busy_file.as_deref()) {
                         if !cli.json {
                             eprintln!("[sweep] SKIPPING {display_name} @ c={ctx_size}: {reason}");
                         }
+                        let _ = append_nightly_log(
+                            &profile_dir,
+                            &nightly_log_file,
+                            &format!("SKIP {display_name} c={ctx_size}: {reason}"),
+                        );
                         entries.push(SweepEntryReport {
                             model_path: model_path.clone(),
                             model_name: display_name.clone(),
@@ -767,7 +920,6 @@ fn main() -> ExitCode {
                         continue;
                     }
 
-                    // Use existing saved profile as seed if present; otherwise unseeded VRAM-math start
                     let seed = existing_profile.as_ref().map(|p| {
                         let mut cfg = p.winner.clone();
                         cfg.ctx_size = ctx_size;
@@ -797,9 +949,11 @@ fn main() -> ExitCode {
                         verbose: !cli.json,
                         seed,
                         finalist_repeats: repeats,
+                        deadline: deadline_instant,
+                        require_idle_mins,
                     };
                     let per_layer_expert_mib = if gguf.is_moe {
-                        estimate_per_layer_expert_mib(&gguf)
+                        estimate_per_layer_expert_mib(gguf)
                     } else {
                         0.0
                     };
@@ -811,7 +965,7 @@ fn main() -> ExitCode {
                             prompt_tokens: 512,
                             gen_tokens,
                         };
-                        run_search(&mut runner, &gguf, &hw, &search_opts)
+                        run_search(&mut runner, gguf, &hw, &search_opts)
                     } else {
                         let mut runner = LlamaServerRunner::new(ServerRunnerOptions {
                             server_path: server.clone(),
@@ -825,7 +979,7 @@ fn main() -> ExitCode {
                             agent_context_tokens: agent_context,
                             gen_tokens,
                         });
-                        run_search(&mut runner, &gguf, &hw, &search_opts)
+                        run_search(&mut runner, gguf, &hw, &search_opts)
                     };
 
                     if is_cancelled() {
@@ -844,6 +998,8 @@ fn main() -> ExitCode {
                         });
                         break 'outer;
                     }
+
+                    let early_stop_reason = outcome.stop_reason.clone();
 
                     if let Some(win) = outcome.winner() {
                         if let (Some(metrics), Some(win_score)) = (&win.metrics, win.score) {
@@ -868,6 +1024,19 @@ fn main() -> ExitCode {
                             };
                             let saved_path = save_profile(&profile_dir, &profile).ok();
 
+                            if is_goal_model {
+                                if let Some(bk) = state.goal.as_mut() {
+                                    if bk.model_key == profile_id {
+                                        bk.record_outcome(
+                                            metrics.gen_tps,
+                                            Some(command.clone()),
+                                            &clock.date_ymd,
+                                            clock.epoch_day,
+                                        );
+                                    }
+                                }
+                            }
+
                             let (status, note) = match &outcome.verification {
                                 Some(v) if v.seed_is_optimal => {
                                     (SweepEntryStatus::KeptSeed, v.verdict.clone())
@@ -879,6 +1048,26 @@ fn main() -> ExitCode {
                             state.mark_completed(profile_id);
                             let _ = state.save(&profile_dir);
                             completed_jobs += 1;
+
+                            let summary_line = format_nightly_summary_line(
+                                &clock.date_ymd,
+                                &display_name,
+                                ctx_size,
+                                Some(metrics.gen_tps),
+                                if is_goal_model {
+                                    parsed_goal.map(|g| g.target_gen_tps)
+                                } else {
+                                    None
+                                },
+                                &note,
+                            );
+                            let _ =
+                                append_nightly_log(&profile_dir, &nightly_log_file, &summary_line);
+                            let _ = append_nightly_log(
+                                &profile_dir,
+                                "nightly-summary.log",
+                                &summary_line,
+                            );
 
                             entries.push(SweepEntryReport {
                                 model_path: model_path.clone(),
@@ -892,6 +1081,16 @@ fn main() -> ExitCode {
                                 profile_path: saved_path,
                                 note,
                             });
+
+                            if let Some(reason) = early_stop_reason {
+                                interrupted = true;
+                                let _ = append_nightly_log(
+                                    &profile_dir,
+                                    &nightly_log_file,
+                                    &format!("STOPPED: {reason}"),
+                                );
+                                break 'outer;
+                            }
                             continue;
                         }
                     }
@@ -906,16 +1105,22 @@ fn main() -> ExitCode {
                         gen_tps: None,
                         command: None,
                         profile_path: None,
-                        note: "no candidate succeeded".into(),
+                        note: early_stop_reason
+                            .clone()
+                            .unwrap_or_else(|| "no candidate succeeded".into()),
                     });
+
+                    if early_stop_reason.is_some() {
+                        interrupted = true;
+                        break 'outer;
+                    }
                 }
             }
 
             if !interrupted && completed_jobs == total_jobs {
-                SweepState::clear(&profile_dir);
-            } else {
-                let _ = state.save(&profile_dir);
+                state.completed.clear();
             }
+            let _ = state.save(&profile_dir);
 
             if cli.json {
                 let report = SweepJsonReport {

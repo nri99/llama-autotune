@@ -132,6 +132,8 @@ mod tests {
             file_hash: "0123456789abcdef".into(),
             architecture: "qwen3moe".into(),
             name: Some("Qwen3-MoE 35B".into()),
+            size_label: Some("35B-A3B".into()),
+            parameter_count: None,
             file_type: Some(12),
             block_count: 40,
             context_length: Some(32768),

@@ -91,7 +91,11 @@ llama-autotune sweep \
 Useful sweep flags:
 - `--recheck`: Re-measures saved winners and keeps them unless a neighbour beats them under the non-overlapping / median-vs-spread rule.
 - `--busy-file /path/to/status.json`: Optional generic guard; skips a run if the JSON file's top-level `"phase"` is `"testing"`. Competing `llama-server` or `magnitude` processes are also checked before every run.
-- **Ctrl+C resume**: Pressing Ctrl+C stops the active `llama-server` cleanly and saves progress to `sweep-state.json` in your profile directory so the next `sweep` resumes where it left off.
+- `--deadline HH:MM`: Local 24h wall-clock deadline; never starts a trial that cannot finish before it and stops cleanly at it.
+- `--require-idle-mins N`: Before each trial, checks that the user has been idle at least `N` minutes (Windows `GetLastInputInfo`; skipped with a note on Linux) and that external GPU utilization is `<= 20%`, otherwise stops cleanly for the night.
+- `--goal largest:15`: Prioritizes the largest model (by GGUF parameter count, multi-part aware) until its median generation reaches `>= 15 tok/s`, records `goal_reached` + the winning command in `sweep-state.json`, and thereafter rechecks it once a week.
+- **Nightly logs**: Appends progress to `nightly-YYYY-MM-DD.log` and a one-line summary to `nightly-summary.log` in the profile directory.
+- **Ctrl+C resume**: Pressing Ctrl+C stops only the `llama-server` PID started by `llama-autotune` and saves progress to `sweep-state.json` so the next `sweep` resumes where it left off.
 - `--json`: Prints the full sweep summary as JSON.
 
 ### 5. Apply saved MoE profiles (`apply`)
