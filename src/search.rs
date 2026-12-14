@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{CandidateConfig, FlashAttn, KvCacheType, LoadMode};
+use crate::config::{CandidateConfig, FlashAttn, KvCacheType, LoadMode, SpecType};
 use crate::gguf::GgufInfo;
 use crate::hardware::{
     check_ram_sufficiency, estimate_required_ram_mib, must_use_mmap, query_available_ram_mib,
@@ -235,6 +235,94 @@ pub fn estimate_initial_n_cpu_moe(
     layers.saturating_sub(gpu_expert_layers)
 }
 
+/// Speculative decoding candidates for a model.
+/// Includes `draft-mtp` and `draft-mtp,ngram-mod` when GGUF metadata reports MTP / next-N layers.
+pub fn candidate_spec_types(model: &GgufInfo) -> Vec<SpecType> {
+    if model.has_mtp_head() {
+        vec![
+            SpecType::None,
+            SpecType::NgramMod,
+            SpecType::DraftMtp,
+            SpecType::DraftMtpNgramMod,
+        ]
+    } else {
+        vec![SpecType::None, SpecType::NgramMod]
+    }
+}
+
+/// Base configuration sized from VRAM math (or Ruvo's big-model mmap shape when the model exceeds
+/// physical RAM) so the first trial fits cleanly without spilling.
+pub fn build_initial_candidate(
+    model: &GgufInfo,
+    usable_vram: u64,
+    ctx_size: u32,
+    force_mmap: bool,
+) -> CandidateConfig {
+    let layers = model.block_count.max(1);
+    if force_mmap {
+        // Larger-than-RAM models page experts from disk: keep micro-batch at 512 (avoid re-streaming
+        // paged-out experts), use flash attention + mmap, enable speculative decoding (MTP+ngram if
+        // present, else ngram), and seed a 2 GiB MoE cache + a couple GPU expert layers when VRAM allows.
+        let mcache = if usable_vram >= 3500 {
+            2048
+        } else {
+            default_moe_cache_mib(usable_vram)
+        };
+        let ncmoe = if usable_vram >= 2500 {
+            layers.saturating_sub(2).max(1)
+        } else {
+            layers
+        };
+        return CandidateConfig {
+            ctx_size,
+            n_cpu_moe: if model.is_moe { Some(ncmoe) } else { None },
+            moe_cache_mib: if model.is_moe { Some(mcache) } else { None },
+            n_gpu_layers: if model.is_moe { None } else { Some(999) },
+            batch_size: 2048,
+            ubatch_size: 512,
+            flash_attn: FlashAttn::On,
+            cache_type_k: KvCacheType::F16,
+            cache_type_v: KvCacheType::F16,
+            spec_type: if model.has_mtp_head() {
+                SpecType::DraftMtpNgramMod
+            } else {
+                SpecType::NgramMod
+            },
+            load_mode: LoadMode::Mmap,
+            op_offload_min_batch: None,
+        };
+    }
+
+    let initial_cache = default_moe_cache_mib(usable_vram);
+    CandidateConfig {
+        ctx_size,
+        n_cpu_moe: if model.is_moe {
+            Some(estimate_initial_n_cpu_moe(
+                model,
+                usable_vram,
+                ctx_size,
+                initial_cache,
+            ))
+        } else {
+            None
+        },
+        moe_cache_mib: if model.is_moe {
+            Some(initial_cache)
+        } else {
+            None
+        },
+        n_gpu_layers: if model.is_moe { None } else { Some(999) },
+        batch_size: 2048,
+        ubatch_size: 1024,
+        flash_attn: FlashAttn::On,
+        cache_type_k: KvCacheType::F16,
+        cache_type_v: KvCacheType::F16,
+        spec_type: SpecType::None,
+        load_mode: LoadMode::None,
+        op_offload_min_batch: None,
+    }
+}
+
 /// Cross-platform silent VRAM spill detector based on a sharp performance cliff compared to a
 /// non-spilling reference measurement (>= 30% drop in generation speed or >= 35% drop in cold PP).
 pub fn is_perf_cliff_spill(candidate: &Metrics, reference: &Metrics) -> bool {
@@ -313,38 +401,8 @@ pub fn run_search<M: Measurer>(
         return run_seeded_hill_climb(runner, seed_cfg, model, usable_vram);
     }
 
-    // Base configuration sized from VRAM math so it fits cleanly without spilling.
-    let mut base = CandidateConfig {
-        ctx_size: opts.ctx_size,
-        n_cpu_moe: if model.is_moe {
-            Some(estimate_initial_n_cpu_moe(
-                model,
-                usable_vram,
-                opts.ctx_size,
-                initial_cache,
-            ))
-        } else {
-            None
-        },
-        moe_cache_mib: if model.is_moe {
-            Some(initial_cache)
-        } else {
-            None
-        },
-        n_gpu_layers: if model.is_moe { None } else { Some(999) },
-        batch_size: 2048,
-        ubatch_size: 1024,
-        flash_attn: FlashAttn::On,
-        cache_type_k: KvCacheType::F16,
-        cache_type_v: KvCacheType::F16,
-        spec_ngram_mod: false,
-        load_mode: if force_mmap {
-            LoadMode::Mmap
-        } else {
-            LoadMode::None
-        },
-        op_offload_min_batch: None,
-    };
+    // Base configuration sized from VRAM math (or Ruvo's big-model mmap shape when larger than RAM).
+    let mut base = build_initial_candidate(model, usable_vram, opts.ctx_size, force_mmap);
 
     // Stage 1: Establish a working baseline and tune GPU/CPU offload
     if model.is_moe {
@@ -549,10 +607,16 @@ pub fn run_search<M: Measurer>(
         }
     }
 
-    // Stage 3: Speculative decoding (--spec-type ngram-mod) — high impact on agent/chat
-    if !runner.out_of_budget() {
+    // Stage 3: Speculative decoding (ngram-mod, plus draft-mtp / draft-mtp,ngram-mod when MTP head exists)
+    for st in candidate_spec_types(model) {
+        if runner.out_of_budget() {
+            break;
+        }
         if let Some(mut c) = runner.best_config() {
-            c.spec_ngram_mod = !c.spec_ngram_mod;
+            if c.spec_type == st {
+                continue;
+            }
+            c.spec_type = st;
             runner.try_candidate("spec-decoding", c, false);
         }
     }
@@ -619,10 +683,15 @@ pub fn run_search<M: Measurer>(
             }
         }
     }
-    if !runner.out_of_budget() {
-        if let Some(final_best) = runner.best_config() {
-            let mut recheck_spec = final_best;
-            recheck_spec.spec_ngram_mod = !recheck_spec.spec_ngram_mod;
+    for st in candidate_spec_types(model) {
+        if runner.out_of_budget() {
+            break;
+        }
+        if let Some(mut recheck_spec) = runner.best_config() {
+            if recheck_spec.spec_type == st {
+                continue;
+            }
+            recheck_spec.spec_type = st;
             runner.try_candidate("recheck-spec", recheck_spec, false);
         }
     }
@@ -657,7 +726,12 @@ fn run_seeded_hill_climb<M: Measurer>(
     if model.is_moe {
         // 2a. +/-1 and +/-2 ncmoe around best-so-far
         let seed_n = seed_cfg.n_cpu_moe.unwrap_or(0);
-        for delta in [1u32, 2] {
+        let down_deltas: &[u32] = if seed_n >= layers {
+            &[1, 2, 4, 6]
+        } else {
+            &[1, 2]
+        };
+        for &delta in down_deltas {
             if runner.out_of_budget() || runner.elapsed() >= explore_cap {
                 break;
             }
@@ -673,7 +747,12 @@ fn run_seeded_hill_climb<M: Measurer>(
                 break;
             }
         }
-        for delta in [1u32, 2] {
+        let down_deltas: &[u32] = if seed_n >= layers {
+            &[1, 2, 4, 6]
+        } else {
+            &[1, 2]
+        };
+        for &delta in down_deltas {
             if runner.out_of_budget() || runner.elapsed() >= explore_cap {
                 break;
             }
@@ -737,8 +816,8 @@ fn run_seeded_hill_climb<M: Measurer>(
         }
     }
 
-    // 2c. -ub 1024 / 2048 / 4096 around best-so-far
-    for ub in [4096u32, 1024, 2048] {
+    // 2c. -ub 512 / 1024 / 2048 / 4096 around best-so-far
+    for ub in [512u32, 4096, 1024, 2048] {
         if runner.out_of_budget() || runner.elapsed() >= explore_cap {
             break;
         }
@@ -752,10 +831,16 @@ fn run_seeded_hill_climb<M: Measurer>(
         }
     }
 
-    // 2d. spec=ngram on/off on current best
-    if !runner.out_of_budget() && runner.elapsed() < explore_cap {
+    // 2d. Speculative decoding variants on current best
+    for st in candidate_spec_types(model) {
+        if runner.out_of_budget() || runner.elapsed() >= explore_cap {
+            break;
+        }
         if let Some(mut c) = runner.best_config() {
-            c.spec_ngram_mod = !c.spec_ngram_mod;
+            if c.spec_type == st {
+                continue;
+            }
+            c.spec_type = st;
             runner.try_candidate("hill-spec", c, false);
         }
     }
@@ -1287,6 +1372,7 @@ mod tests {
             expert_count: 256,
             expert_used_count: 8,
             is_moe: true,
+            nextn_predict_layers: 0,
         }
     }
 
@@ -1430,7 +1516,7 @@ mod tests {
                 pp += 60.0;
                 append_ms -= 100.0;
             }
-            if cfg.spec_ngram_mod {
+            if cfg.spec_type != SpecType::None {
                 gen += 4.0;
             }
             if cfg.flash_attn == FlashAttn::On && cfg.cache_type_k == KvCacheType::Q8_0 {
@@ -1528,7 +1614,7 @@ mod tests {
         assert_eq!(winner.config.n_cpu_moe, Some(36));
         assert_eq!(winner.config.batch_size, 4096);
         assert_eq!(winner.config.ubatch_size, 2048);
-        assert!(winner.config.spec_ngram_mod);
+        assert_eq!(winner.config.spec_type, SpecType::NgramMod);
         assert_eq!(winner.config.cache_type_k, KvCacheType::Q8_0);
         assert_eq!(winner.config.op_offload_min_batch, Some(64));
     }
@@ -1581,6 +1667,7 @@ mod tests {
             expert_count: 0,
             expert_used_count: 0,
             is_moe: false,
+            nextn_predict_layers: 0,
         };
         let hw = fake_hw_8gb();
         let mut measurer = DenseMeasurer { max_ngl: 24 };
@@ -1865,7 +1952,12 @@ mod tests {
                     let g = seq[self.seed_call % seq.len()];
                     self.seed_call += 1;
                     (268.0, g, 1157.0)
-                } else if cfg.n_cpu_moe == Some(33) && cfg.moe_cache_mib == Some(2048) {
+                } else if cfg.n_cpu_moe == Some(33)
+                    && cfg.moe_cache_mib == Some(2048)
+                    && cfg.ubatch_size == 2048
+                    && cfg.spec_type == SpecType::NgramMod
+                    && cfg.op_offload_min_batch.is_none()
+                {
                     // Upward outlier on run 1 (27.4), then 26.4 and 25.9:
                     // Every run beats seed's best (25.5), even though spread is wide!
                     let seq = [27.4, 26.4, 25.9];
@@ -2058,6 +2150,7 @@ mod tests {
             expert_count: 256,
             expert_used_count: 8,
             is_moe: true,
+            nextn_predict_layers: 0,
         };
         let hw = fake_hw_8gb(); // 32768 MiB RAM, 8176 MiB VRAM
         let opts = SearchOptions {
@@ -2086,5 +2179,36 @@ mod tests {
         );
         let winner = outcome.winner().expect("should produce a winner");
         assert_eq!(winner.config.load_mode, LoadMode::Mmap);
+        assert_eq!(winner.config.ubatch_size, 512);
+    }
+
+    #[test]
+    fn mtp_metadata_enables_draft_mtp_candidates_and_big_model_start_shape() {
+        let mut model = fake_moe_model_13gb();
+        assert_eq!(
+            candidate_spec_types(&model),
+            vec![SpecType::None, SpecType::NgramMod]
+        );
+
+        model.nextn_predict_layers = 1;
+        assert!(model.has_mtp_head());
+        assert_eq!(
+            candidate_spec_types(&model),
+            vec![
+                SpecType::None,
+                SpecType::NgramMod,
+                SpecType::DraftMtp,
+                SpecType::DraftMtpNgramMod,
+            ]
+        );
+
+        // Big mmap model with MTP head starts with Ruvo's shape: -ub 512, mmap, draft-mtp,ngram-mod, ncmoe < layers
+        let init = build_initial_candidate(&model, 6778, 32768, true);
+        assert_eq!(init.load_mode, LoadMode::Mmap);
+        assert_eq!(init.ubatch_size, 512);
+        assert_eq!(init.batch_size, 2048);
+        assert_eq!(init.spec_type, SpecType::DraftMtpNgramMod);
+        assert_eq!(init.moe_cache_mib, Some(2048));
+        assert_eq!(init.n_cpu_moe, Some(38)); // 40 - 2
     }
 }

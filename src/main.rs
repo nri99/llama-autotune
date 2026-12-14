@@ -974,22 +974,31 @@ fn main() -> ExitCode {
                     let mut force_goal_run = false;
                     if is_goal_model {
                         if let Some(sg) = parsed_goal {
-                            let bk = state.goal.get_or_insert_with(|| GoalBookkeeping {
-                                model_key: profile_id.clone(),
-                                model_name: display_name.clone(),
-                                ctx_size,
-                                target_gen_tps: sg.target_gen_tps,
-                                goal_reached: false,
-                                best_gen_tps: existing_profile
-                                    .as_ref()
-                                    .map(|p| p.metrics.gen_tps)
-                                    .unwrap_or(0.0),
-                                winning_command: existing_profile
-                                    .as_ref()
-                                    .map(|p| p.command.clone()),
-                                last_recheck_date: None,
-                                last_recheck_epoch_day: None,
-                            });
+                            let need_reset = state
+                                .goal
+                                .as_ref()
+                                .map(|g| g.model_key != profile_id)
+                                .unwrap_or(true);
+                            if need_reset {
+                                state.goal = Some(GoalBookkeeping {
+                                    model_key: profile_id.clone(),
+                                    model_name: display_name.clone(),
+                                    ctx_size,
+                                    target_gen_tps: sg.target_gen_tps,
+                                    goal_reached: false,
+                                    best_gen_tps: existing_profile
+                                        .as_ref()
+                                        .map(|p| p.metrics.gen_tps)
+                                        .unwrap_or(0.0),
+                                    winning_command: existing_profile
+                                        .as_ref()
+                                        .map(|p| p.command.clone()),
+                                    last_recheck_date: None,
+                                    last_recheck_epoch_day: None,
+                                });
+                            }
+                            let bk = state.goal.as_mut().unwrap();
+                            bk.target_gen_tps = sg.target_gen_tps;
                             if bk.model_key == profile_id && !recheck {
                                 if !bk.should_run_tonight(clock.epoch_day) {
                                     completed_jobs += 1;

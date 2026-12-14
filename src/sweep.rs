@@ -803,6 +803,7 @@ mod tests {
             expert_count: 0,
             expert_used_count: 0,
             is_moe: false,
+            nextn_predict_layers: 0,
         };
         let big_info = GgufInfo {
             name: Some("Big-70B".into()),

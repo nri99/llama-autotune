@@ -141,6 +141,7 @@ mod tests {
             expert_count: 128,
             expert_used_count: 8,
             is_moe: true,
+            nextn_predict_layers: 0,
         }
     }
 
@@ -172,7 +173,7 @@ mod tests {
             flash_attn: FlashAttn::On,
             cache_type_k: KvCacheType::Q8_0,
             cache_type_v: KvCacheType::Q8_0,
-            spec_ngram_mod: true,
+            spec_type: crate::config::SpecType::NgramMod,
             load_mode: LoadMode::None,
             op_offload_min_batch: Some(64),
         };

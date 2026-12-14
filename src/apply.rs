@@ -187,7 +187,7 @@ mod tests {
             flash_attn: FlashAttn::On,
             cache_type_k: KvCacheType::F16,
             cache_type_v: KvCacheType::F16,
-            spec_ngram_mod: true,
+            spec_type: crate::config::SpecType::NgramMod,
             load_mode: LoadMode::None,
             op_offload_min_batch: None,
         };

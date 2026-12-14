@@ -51,6 +51,48 @@ impl LoadMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpecType {
+    #[default]
+    None,
+    NgramMod,
+    DraftMtp,
+    DraftMtpNgramMod,
+}
+
+impl SpecType {
+    pub fn as_flag_value(self) -> Option<&'static str> {
+        match self {
+            SpecType::None => None,
+            SpecType::NgramMod => Some("ngram-mod"),
+            SpecType::DraftMtp => Some("draft-mtp"),
+            SpecType::DraftMtpNgramMod => Some("draft-mtp,ngram-mod"),
+        }
+    }
+
+    pub fn short_label(self) -> Option<&'static str> {
+        match self {
+            SpecType::None => None,
+            SpecType::NgramMod => Some("spec=ngram"),
+            SpecType::DraftMtp => Some("spec=mtp"),
+            SpecType::DraftMtpNgramMod => Some("spec=mtp+ngram"),
+        }
+    }
+
+    pub fn parse_flag_value(v: &str) -> Self {
+        let lower = v.to_ascii_lowercase();
+        let has_mtp = lower.contains("draft-mtp");
+        let has_ngram = lower.contains("ngram-mod");
+        match (has_mtp, has_ngram) {
+            (true, true) => SpecType::DraftMtpNgramMod,
+            (true, false) => SpecType::DraftMtp,
+            (false, true) => SpecType::NgramMod,
+            (false, false) => SpecType::None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct CandidateConfig {
     /// Target context size (`-c`).
@@ -71,8 +113,9 @@ pub struct CandidateConfig {
     pub cache_type_k: KvCacheType,
     /// KV cache V type (`--cache-type-v`).
     pub cache_type_v: KvCacheType,
-    /// Speculative decoding with `--spec-type ngram-mod`.
-    pub spec_ngram_mod: bool,
+    /// Speculative decoding (`--spec-type ngram-mod|draft-mtp|draft-mtp,ngram-mod`).
+    #[serde(default)]
+    pub spec_type: SpecType,
     /// Model load mode (`--load-mode none|mmap`).
     pub load_mode: LoadMode,
     /// `GGML_OP_OFFLOAD_MIN_BATCH` env var (relevant when MoE experts are in RAM).
@@ -102,7 +145,7 @@ impl CandidateConfig {
             flash_attn: FlashAttn::On,
             cache_type_k: KvCacheType::F16,
             cache_type_v: KvCacheType::F16,
-            spec_ngram_mod: false,
+            spec_type: SpecType::None,
             load_mode: LoadMode::None,
             op_offload_min_batch: None,
         };
@@ -194,7 +237,7 @@ impl CandidateConfig {
                 }
                 "--spec-type" => {
                     let v = next_val(&mut i, tok)?;
-                    cfg.spec_ngram_mod = v.to_ascii_lowercase().contains("ngram-mod");
+                    cfg.spec_type = SpecType::parse_flag_value(&v);
                 }
                 "-lm" | "--load-mode" => {
                     let v = next_val(&mut i, tok)?;
@@ -258,9 +301,9 @@ impl CandidateConfig {
             args.push(self.cache_type_v.as_flag_value().into());
         }
 
-        if self.spec_ngram_mod {
+        if let Some(spec_flag) = self.spec_type.as_flag_value() {
             args.push("--spec-type".into());
-            args.push("ngram-mod".into());
+            args.push(spec_flag.into());
         }
 
         args.push("-b".into());
@@ -330,8 +373,8 @@ impl CandidateConfig {
             ));
         }
         items.push(format!("lm={}", self.load_mode.as_flag_value()));
-        if self.spec_ngram_mod {
-            items.push("spec=ngram".into());
+        if let Some(lbl) = self.spec_type.short_label() {
+            items.push(lbl.into());
         }
         if let Some(mb) = self.op_offload_min_batch {
             items.push(format!("minb={mb}"));
@@ -397,7 +440,7 @@ mod tests {
             flash_attn: FlashAttn::On,
             cache_type_k: KvCacheType::Q8_0,
             cache_type_v: KvCacheType::Q8_0,
-            spec_ngram_mod: true,
+            spec_type: SpecType::NgramMod,
             load_mode: LoadMode::None,
             op_offload_min_batch: Some(64),
         };
@@ -448,7 +491,7 @@ mod tests {
             flash_attn: FlashAttn::Off,
             cache_type_k: KvCacheType::F16,
             cache_type_v: KvCacheType::F16,
-            spec_ngram_mod: false,
+            spec_type: SpecType::None,
             load_mode: LoadMode::Mmap,
             op_offload_min_batch: None,
         };
@@ -472,7 +515,7 @@ mod tests {
             flash_attn: FlashAttn::On,
             cache_type_k: KvCacheType::F16,
             cache_type_v: KvCacheType::F16,
-            spec_ngram_mod: false,
+            spec_type: SpecType::None,
             load_mode: LoadMode::None,
             op_offload_min_batch: None,
         };
@@ -495,8 +538,15 @@ mod tests {
         assert_eq!(cfg.moe_cache_mib, Some(2048));
         assert_eq!(cfg.load_mode, LoadMode::None);
         assert_eq!(cfg.flash_attn, FlashAttn::On);
-        assert!(cfg.spec_ngram_mod);
+        assert_eq!(cfg.spec_type, SpecType::NgramMod);
         assert_eq!(cfg.ubatch_size, 2048);
         assert_eq!(cfg.batch_size, 4096);
+
+        let mtp_seed = "--n-cpu-moe 46 --moe-cache-mib 2048 --load-mode mmap -fa on --spec-type draft-mtp,ngram-mod -b 2048 -ub 512";
+        let mtp_cfg = CandidateConfig::from_seed_args(mtp_seed, 32768, true).expect("parse mtp");
+        assert_eq!(mtp_cfg.spec_type, SpecType::DraftMtpNgramMod);
+        let flags = mtp_cfg.to_server_flags();
+        let idx = flags.iter().position(|f| f == "--spec-type").expect("flag");
+        assert_eq!(flags[idx + 1], "draft-mtp,ngram-mod");
     }
 }

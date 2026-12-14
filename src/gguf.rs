@@ -28,11 +28,19 @@ pub struct GgufInfo {
     pub expert_count: u32,
     pub expert_used_count: u32,
     pub is_moe: bool,
+    /// Number of MTP / next-N prediction layers (`*.nextn_predict_layers` or `*.mtp_layers`), if any.
+    #[serde(default)]
+    pub nextn_predict_layers: u32,
 }
 
 impl GgufInfo {
     pub fn file_size_mib(&self) -> u64 {
         self.file_size_bytes / (1024 * 1024)
+    }
+
+    /// Returns `true` if the GGUF metadata advertises embedded MTP / next-N prediction layers.
+    pub fn has_mtp_head(&self) -> bool {
+        self.nextn_predict_layers > 0
     }
 }
 
@@ -165,6 +173,14 @@ pub fn parse_gguf_header<R: Read + Seek>(
     let expert_count = get_arch_u32("expert_count").unwrap_or(0);
     let expert_used_count = get_arch_u32("expert_used_count").unwrap_or(0);
     let is_moe = expert_count > 0;
+    let nextn_predict_layers = get_arch_u32("nextn_predict_layers")
+        .or_else(|| get_arch_u32("mtp_layers"))
+        .or_else(|| {
+            kv.iter()
+                .find(|(k, _)| k.ends_with(".nextn_predict_layers") || k.ends_with(".mtp_layers"))
+                .and_then(|(_, v)| v.as_u32())
+        })
+        .unwrap_or(0);
 
     Ok(GgufInfo {
         version,
@@ -183,6 +199,7 @@ pub fn parse_gguf_header<R: Read + Seek>(
         expert_count,
         expert_used_count,
         is_moe,
+        nextn_predict_layers,
     })
 }
 
@@ -199,6 +216,8 @@ fn should_keep_key(key: &str) -> bool {
         || key.ends_with(".embedding_length")
         || key.ends_with(".expert_count")
         || key.ends_with(".expert_used_count")
+        || key.ends_with(".nextn_predict_layers")
+        || key.ends_with(".mtp_layers")
 }
 
 fn read_u8<R: Read>(r: &mut R) -> Result<u8, GgufError> {
