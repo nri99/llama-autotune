@@ -1,0 +1,444 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+
+use llama_autotune::gguf::inspect_gguf;
+use llama_autotune::hardware::detect_hardware;
+use llama_autotune::output::{
+    format_profiles_table, format_trials_table, BenchJsonReport, TuneJsonReport, WinnerJson,
+};
+use llama_autotune::profile::{
+    build_profile_id, default_profile_dir, list_profiles, save_profile, SavedProfile,
+};
+use llama_autotune::runner::{
+    is_llama_bench_binary, LlamaBenchRunner, LlamaServerRunner, ServerRunnerOptions,
+};
+use llama_autotune::scoring::{compute_score, ScoreMode};
+use llama_autotune::search::{run_search, SearchOptions};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "llama-autotune",
+    version,
+    about = "Find the fastest llama.cpp settings for a GGUF model on your machine"
+)]
+struct Cli {
+    /// Emit machine-readable JSON output
+    #[arg(long, global = true)]
+    json: bool,
+
+    /// Override the directory where tuned profiles are stored
+    #[arg(long, global = true)]
+    profile_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Search for the fastest llama.cpp settings within a time budget
+    Tune {
+        /// Path to llama-server (or llama-bench) executable
+        #[arg(long, alias = "llama-server", alias = "binary")]
+        server: PathBuf,
+
+        /// Path to the GGUF model file
+        #[arg(short, long)]
+        model: PathBuf,
+
+        /// Time budget in seconds (e.g. 600 for 10 minutes)
+        #[arg(long, default_value_t = 600)]
+        budget_secs: u64,
+
+        /// Target context size (-c)
+        #[arg(short = 'c', long, default_value_t = 16384)]
+        ctx_size: u32,
+
+        /// Scoring profile: agent (default), chat, or bulk
+        #[arg(long, value_enum, default_value_t = ScoreMode::Agent)]
+        score: ScoreMode,
+
+        /// Minimum free VRAM safety margin in MiB (default: 1024 MiB = 1 GiB)
+        #[arg(long, default_value_t = 1024)]
+        vram_margin_mib: u64,
+
+        /// Localhost port to bind llama-server during benchmarking
+        #[arg(long, default_value_t = 18111)]
+        port: u16,
+
+        /// Target cached context size (tokens) for the agent append test
+        #[arg(long, default_value_t = 8192)]
+        agent_context: u32,
+
+        /// Tokens to generate per measurement request
+        #[arg(long, default_value_t = 64)]
+        gen_tokens: u32,
+
+        /// Do not save the winning profile to disk
+        #[arg(long)]
+        no_save: bool,
+    },
+
+    /// Show saved profiles
+    Show {
+        /// Optional substring filter matching profile ID, model name, or GPU name
+        filter: Option<String>,
+    },
+
+    /// Measure one specific llama-server configuration
+    Bench {
+        /// Path to llama-server executable
+        #[arg(long, alias = "llama-server", alias = "binary")]
+        server: PathBuf,
+
+        /// Path to the GGUF model file
+        #[arg(short, long)]
+        model: PathBuf,
+
+        /// Context size hint (used to size the cached agent prompt; also pass -c in extra args if needed)
+        #[arg(short = 'c', long, default_value_t = 16384)]
+        ctx_size: u32,
+
+        /// Scoring profile: agent (default), chat, or bulk
+        #[arg(long, value_enum, default_value_t = ScoreMode::Agent)]
+        score: ScoreMode,
+
+        /// Minimum free VRAM safety margin in MiB (0 to disable check)
+        #[arg(long, default_value_t = 1024)]
+        vram_margin_mib: u64,
+
+        /// Localhost port to bind llama-server
+        #[arg(long, default_value_t = 18111)]
+        port: u16,
+
+        /// Target cached context size (tokens) for the agent append test
+        #[arg(long, default_value_t = 8192)]
+        agent_context: u32,
+
+        /// Tokens to generate per measurement request
+        #[arg(long, default_value_t = 64)]
+        gen_tokens: u32,
+
+        /// Optional GGML_OP_OFFLOAD_MIN_BATCH env var value
+        #[arg(long)]
+        op_offload_min_batch: Option<u32>,
+
+        /// Extra flags forwarded directly to llama-server (pass after `--`)
+        #[arg(last = true)]
+        extra_args: Vec<String>,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let profile_dir = cli.profile_dir.unwrap_or_else(default_profile_dir);
+
+    match cli.command {
+        Commands::Tune {
+            server,
+            model,
+            budget_secs,
+            ctx_size,
+            score,
+            vram_margin_mib,
+            port,
+            agent_context,
+            gen_tokens,
+            no_save,
+        } => {
+            let gguf = match inspect_gguf(&model) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("Error inspecting GGUF {}: {e}", model.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let hw = detect_hardware(&server);
+
+            if !cli.json {
+                println!(
+                    "Model: {} (arch={}, layers={}, size={} MiB, {})",
+                    gguf.name.as_deref().unwrap_or_else(|| model
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("unknown")),
+                    gguf.architecture,
+                    gguf.block_count,
+                    gguf.file_size_mib(),
+                    if gguf.is_moe {
+                        format!("MoE {}x{}", gguf.expert_count, gguf.expert_used_count)
+                    } else {
+                        "dense".to_string()
+                    }
+                );
+                if let Some(gpu) = hw.primary_gpu() {
+                    println!(
+                        "Hardware: {} ({}: {} MiB total, {} MiB free) | RAM: {} MiB | CPU: {} cores",
+                        gpu.name,
+                        gpu.id,
+                        gpu.total_vram_mib,
+                        gpu.free_vram_mib,
+                        hw.total_ram_mib,
+                        hw.cpu_physical_cores
+                    );
+                } else {
+                    println!(
+                        "Hardware: CPU-only | RAM: {} MiB | CPU: {} cores",
+                        hw.total_ram_mib, hw.cpu_physical_cores
+                    );
+                }
+                println!(
+                    "Tuning: score={}, budget={}s, ctx={}, vram_margin={} MiB\n",
+                    score.as_str(),
+                    budget_secs,
+                    ctx_size,
+                    vram_margin_mib
+                );
+            }
+
+            let search_opts = SearchOptions {
+                ctx_size,
+                score_mode: score,
+                budget: Duration::from_secs(budget_secs),
+                vram_margin_mib,
+                verbose: !cli.json,
+            };
+
+            let outcome = if is_llama_bench_binary(&server) {
+                let mut runner = LlamaBenchRunner {
+                    bench_path: server.clone(),
+                    model_path: model.clone(),
+                    prompt_tokens: 512,
+                    gen_tokens,
+                };
+                run_search(&mut runner, &gguf, &hw, &search_opts)
+            } else {
+                let mut runner = LlamaServerRunner::new(ServerRunnerOptions {
+                    server_path: server.clone(),
+                    model_path: model.clone(),
+                    port,
+                    vram_margin_mib,
+                    startup_timeout: Duration::from_secs(120),
+                    request_timeout: Duration::from_secs(180),
+                    agent_context_tokens: agent_context,
+                    gen_tokens,
+                });
+                run_search(&mut runner, &gguf, &hw, &search_opts)
+            };
+
+            let model_filename = model
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("model.gguf");
+            let mut saved_profile_path = None;
+            let mut winner_json = None;
+
+            if let Some(win) = outcome.winner() {
+                if let (Some(metrics), Some(win_score)) = (&win.metrics, win.score) {
+                    let command = win.config.format_command(&server, &model);
+                    let server_flags = win.config.to_server_flags();
+                    let env_vars = win.config.env_vars();
+
+                    if !no_save {
+                        let profile_id =
+                            build_profile_id(&gguf, model_filename, &hw.primary_gpu_name());
+                        let profile = SavedProfile {
+                            profile_id,
+                            model_name: gguf
+                                .name
+                                .clone()
+                                .unwrap_or_else(|| model_filename.to_string()),
+                            model_file_hash: gguf.file_hash.clone(),
+                            model_architecture: gguf.architecture.clone(),
+                            is_moe: gguf.is_moe,
+                            gpu_name: hw.primary_gpu_name(),
+                            score_mode: score,
+                            score: win_score,
+                            winner: win.config.clone(),
+                            server_flags: server_flags.clone(),
+                            env_vars: env_vars.clone(),
+                            command: command.clone(),
+                            metrics: metrics.clone(),
+                            hardware: hw.clone(),
+                        };
+                        match save_profile(&profile_dir, &profile) {
+                            Ok(path) => saved_profile_path = Some(path),
+                            Err(e) => eprintln!("Warning: failed to save profile: {e}"),
+                        }
+                    }
+
+                    winner_json = Some(WinnerJson {
+                        trial_index: win.trial_index,
+                        score: win_score,
+                        config: win.config.clone(),
+                        server_flags,
+                        env_vars,
+                        command,
+                        metrics: metrics.clone(),
+                    });
+                }
+            }
+
+            if cli.json {
+                let report = TuneJsonReport {
+                    model: gguf,
+                    hardware: hw,
+                    score_mode: score,
+                    elapsed_secs: outcome.elapsed_secs,
+                    budget_exhausted: outcome.budget_exhausted,
+                    trials: outcome.trials,
+                    winner: winner_json,
+                    saved_profile_path,
+                };
+                match serde_json::to_string_pretty(&report) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("Failed to serialize JSON report: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                println!("\n{}", format_trials_table(&outcome));
+                if let Some(w) = &winner_json {
+                    println!("Winner (trial #{}, score {:.2}):", w.trial_index, w.score);
+                    println!("  {}\n", w.command);
+                    if let Some(p) = &saved_profile_path {
+                        println!("Saved profile: {}", p.display());
+                    }
+                } else {
+                    eprintln!("No candidate succeeded within the time budget.");
+                    return ExitCode::FAILURE;
+                }
+            }
+
+            ExitCode::SUCCESS
+        }
+
+        Commands::Show { filter } => {
+            let profiles = match list_profiles(&profile_dir) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("Error reading profiles from {}: {e}", profile_dir.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let filtered: Vec<(PathBuf, SavedProfile)> = match filter {
+                Some(ref q) => {
+                    let ql = q.to_ascii_lowercase();
+                    profiles
+                        .into_iter()
+                        .filter(|(_, p)| {
+                            p.profile_id.to_ascii_lowercase().contains(&ql)
+                                || p.model_name.to_ascii_lowercase().contains(&ql)
+                                || p.gpu_name.to_ascii_lowercase().contains(&ql)
+                        })
+                        .collect()
+                }
+                None => profiles,
+            };
+
+            if cli.json {
+                let items: Vec<&SavedProfile> = filtered.iter().map(|(_, p)| p).collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into())
+                );
+            } else {
+                print!("{}", format_profiles_table(&filtered));
+                if filtered.len() == 1 {
+                    let (path, p) = &filtered[0];
+                    println!("\nCommand:\n  {}", p.command);
+                    println!("File: {}", path.display());
+                }
+            }
+            ExitCode::SUCCESS
+        }
+
+        Commands::Bench {
+            server,
+            model,
+            ctx_size,
+            score,
+            vram_margin_mib,
+            port,
+            agent_context,
+            gen_tokens,
+            op_offload_min_batch,
+            mut extra_args,
+        } => {
+            let gguf = match inspect_gguf(&model) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("Error inspecting GGUF {}: {e}", model.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let hw = detect_hardware(&server);
+
+            // Ensure `-c` is present if the user didn't pass one in extra_args
+            let has_ctx = extra_args.iter().any(|a| a == "-c" || a == "--ctx-size");
+            if !has_ctx {
+                extra_args.push("-c".into());
+                extra_args.push(ctx_size.to_string());
+            }
+
+            let mut env_vars = BTreeMap::new();
+            if let Some(mb) = op_offload_min_batch {
+                env_vars.insert("GGML_OP_OFFLOAD_MIN_BATCH".into(), mb.to_string());
+            }
+
+            let runner = LlamaServerRunner::new(ServerRunnerOptions {
+                server_path: server,
+                model_path: model,
+                port,
+                vram_margin_mib,
+                startup_timeout: Duration::from_secs(120),
+                request_timeout: Duration::from_secs(180),
+                agent_context_tokens: agent_context,
+                gen_tokens,
+            });
+
+            match runner.measure_flags(&extra_args, &env_vars, ctx_size) {
+                Ok(metrics) => {
+                    let score_val = compute_score(&metrics, score);
+                    if cli.json {
+                        let report = BenchJsonReport {
+                            model: gguf,
+                            hardware: hw,
+                            score_mode: score,
+                            score: score_val,
+                            flags: extra_args,
+                            env_vars,
+                            metrics,
+                        };
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else {
+                        let app = metrics
+                            .agent_append_ms
+                            .map(|ms| format!("{ms:.1} ms"))
+                            .unwrap_or_else(|| "n/a".into());
+                        println!("Cold PP:      {:.1} tok/s", metrics.cold_pp_tps);
+                        println!("Generation:   {:.1} tok/s", metrics.gen_tps);
+                        println!("Agent append: {app}");
+                        if let Some(vram) = metrics.free_vram_mib_loaded {
+                            println!("Free VRAM:    {vram} MiB (loaded)");
+                        }
+                        println!("Score ({}):  {:.2}", score.as_str(), score_val);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(fail) => {
+                    eprintln!("Benchmark failed ({:?}): {}", fail.kind, fail.message);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    }
+}
