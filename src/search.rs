@@ -108,6 +108,42 @@ pub fn spread_f64(values: &[f64]) -> f64 {
     (max - min).max(0.0)
 }
 
+/// Evaluate whether `challenger_scores` reliably beats `seed_scores`.
+///
+/// A challenger wins if EITHER:
+/// 1. Median beats seed by more than the measured run-to-run spread:
+///    `median(challenger) > median(seed) + max(spread(seed), spread(challenger))`, OR
+/// 2. Strictly non-overlapping ranges across repeated runs (`>= 2` runs each):
+///    `min(challenger) > max(seed)`.
+pub fn challenger_beats_seed(seed_scores: &[f64], challenger_scores: &[f64]) -> bool {
+    if seed_scores.is_empty() || challenger_scores.is_empty() {
+        return false;
+    }
+    let seed_med = median_f64(seed_scores);
+    let chall_med = median_f64(challenger_scores);
+    let noise_threshold = spread_f64(seed_scores).max(spread_f64(challenger_scores));
+
+    if chall_med > seed_med + noise_threshold {
+        return true;
+    }
+
+    if seed_scores.len() >= 2 && challenger_scores.len() >= 2 {
+        let seed_max = seed_scores
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        let chall_min = challenger_scores
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        if chall_min > seed_max {
+            return true;
+        }
+    }
+
+    false
+}
+
 impl SearchOutcome {
     pub fn winner(&self) -> Option<&TrialResult> {
         self.winner_index.and_then(|i| self.trials.get(i))
@@ -784,8 +820,7 @@ fn run_seeded_hill_climb<M: Measurer>(
             runner.trials[c_idx].metrics = Some(med_m);
         }
 
-        let noise_threshold = seed_spread.max(c_spr);
-        if c_med > seed_median + noise_threshold {
+        if challenger_beats_seed(&seed_scores, &challenger_scores) {
             seed_is_optimal = false;
             final_winner_idx = c_idx;
         }
@@ -806,9 +841,23 @@ fn run_seeded_hill_climb<M: Measurer>(
     } else {
         let c_med = challenger_median.unwrap_or(seed_median);
         let delta = c_med - seed_median;
-        format!(
-            "new winner beats seed median ({c_med:.2} vs {seed_median:.2}, delta +{delta:.2} > spread {noise_threshold:.2})"
-        )
+        if c_med > seed_median + noise_threshold {
+            format!(
+                "new winner beats seed median ({c_med:.2} vs {seed_median:.2}, delta +{delta:.2} > spread {noise_threshold:.2})"
+            )
+        } else {
+            let c_min = challenger_scores
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            let s_max = seed_scores
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            format!(
+                "new winner beats seed with non-overlapping ranges (challenger min {c_min:.2} > seed max {s_max:.2}, median {c_med:.2} vs {seed_median:.2})"
+            )
+        }
     };
 
     runner.best_idx = Some(final_winner_idx);
@@ -1537,5 +1586,101 @@ mod tests {
         assert_eq!(winner.config.moe_cache_mib, Some(2560));
         assert_eq!(winner.config.n_cpu_moe, Some(35));
         assert!(ver.challenger_median.unwrap() > ver.seed_median + ver.noise_threshold);
+    }
+
+    #[test]
+    fn win_rule_accepts_either_median_vs_spread_or_non_overlapping_ranges() {
+        // Case 1 (non-overlapping ranges win despite upward outlier widening challenger spread):
+        // Seed:       [54.55, 54.56, 54.65] -> median 54.56, max 54.65, spread 0.10
+        // Challenger: [56.35, 55.52, 55.20] -> median 55.52, min 55.20, spread 1.15
+        // delta = +0.96 <= max_spread (1.15), BUT min(55.20) > max(54.65) -> WIN
+        assert!(challenger_beats_seed(
+            &[54.55, 54.56, 54.65],
+            &[56.35, 55.52, 55.20]
+        ));
+
+        // Case 2 (median-vs-spread win):
+        // Seed:       [54.0, 54.5, 53.5] -> median 54.0, spread 1.0
+        // Challenger: [56.0, 56.5, 57.0] -> median 56.5, spread 1.0 -> delta +2.5 > 1.0 -> WIN
+        assert!(challenger_beats_seed(
+            &[54.0, 54.5, 53.5],
+            &[56.0, 56.5, 57.0]
+        ));
+
+        // Case 3 (overlapping noise — neither rule holds):
+        // Seed:       [53.0, 54.0, 55.0] -> median 54.0, max 55.0, spread 2.0
+        // Challenger: [54.8, 55.0, 55.2] -> median 55.0, min 54.8, spread 0.4
+        // delta +1.0 <= 2.0 AND min(54.8) <= max(55.0) -> NOT a win
+        assert!(!challenger_beats_seed(
+            &[53.0, 54.0, 55.0],
+            &[54.8, 55.0, 55.2]
+        ));
+    }
+
+    #[test]
+    fn non_overlapping_challenger_wins_in_seeded_search_despite_upward_outlier() {
+        struct NonOverlappingOutlierMeasurer {
+            seed: CandidateConfig,
+            seed_call: usize,
+            chall_call: usize,
+        }
+        impl Measurer for NonOverlappingOutlierMeasurer {
+            fn measure(&mut self, cfg: &CandidateConfig) -> Result<Metrics, MeasurementFailure> {
+                let (pp, gen, append) = if cfg == &self.seed {
+                    let seq = [25.4, 25.4, 25.5];
+                    let g = seq[self.seed_call % seq.len()];
+                    self.seed_call += 1;
+                    (268.0, g, 1157.0)
+                } else if cfg.n_cpu_moe == Some(33) && cfg.moe_cache_mib == Some(2048) {
+                    // Upward outlier on run 1 (27.4), then 26.4 and 25.9:
+                    // Every run beats seed's best (25.5), even though spread is wide!
+                    let seq = [27.4, 26.4, 25.9];
+                    let g = seq[self.chall_call % seq.len()];
+                    self.chall_call += 1;
+                    (269.0, g, 1155.0)
+                } else {
+                    (240.0, 22.0, 1300.0)
+                };
+                Ok(Metrics {
+                    cold_pp_tps: pp,
+                    gen_tps: gen,
+                    agent_append_ms: Some(append),
+                    agent_append_tokens: Some(64),
+                    agent_cached_tokens: Some(8000),
+                    free_vram_mib_loaded: Some(890),
+                    elapsed_secs: 0.05,
+                })
+            }
+        }
+
+        let seed = CandidateConfig::from_seed_args(
+            "--n-cpu-moe 34 --moe-cache-mib 2048 --load-mode none -fa on --spec-type ngram-mod -ub 2048 -b 4096",
+            16384,
+            true,
+        )
+        .unwrap();
+        let mut measurer = NonOverlappingOutlierMeasurer {
+            seed: seed.clone(),
+            seed_call: 0,
+            chall_call: 0,
+        };
+        let opts = SearchOptions {
+            ctx_size: 16384,
+            score_mode: ScoreMode::Agent,
+            budget: Duration::from_secs(60),
+            vram_margin_mib: 600,
+            verbose: false,
+            seed: Some(seed),
+            finalist_repeats: 3,
+        };
+
+        let outcome = run_search(&mut measurer, &fake_moe_model_13gb(), &fake_hw_8gb(), &opts);
+        let winner = outcome.winner().expect("winner");
+        let ver = outcome.verification.as_ref().expect("verification");
+
+        assert!(!ver.seed_is_optimal);
+        assert_eq!(winner.config.n_cpu_moe, Some(33));
+        assert_eq!(winner.config.moe_cache_mib, Some(2048));
+        assert!(ver.verdict.contains("non-overlapping ranges"));
     }
 }
