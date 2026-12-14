@@ -80,7 +80,7 @@ enum Commands {
         gen_tokens: u32,
 
         /// Seed with existing llama-server flags (measured first; search hill-climbs around it)
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         seed_command: Option<String>,
 
         /// Seed from a previously saved profile JSON file
