@@ -141,35 +141,73 @@ fn extract_adapter_instance(header_lower: &str) -> Option<String> {
     Some(header_lower[start + 1..start + 1 + end].to_string())
 }
 
+/// Dedicated VRAM headroom (MiB) at or below which WDDM/Vulkan is considered truly saturated
+/// and actively spilling GPU-resident allocations into shared system memory.
+pub const VRAM_SATURATION_HEADROOM_MIB: u64 = 300;
+
+/// Unexpected shared GPU memory growth (MiB) beyond expected pinned CPU-expert host buffers
+/// that indicates silent WDDM spilling when dedicated VRAM is also under margin pressure.
+pub const UNEXPECTED_SHARED_SPILL_MIB: u64 = 512;
+
+/// Estimate expected `Vulkan_Host` pinned shared memory (MiB) for CPU-resident MoE experts,
+/// plus a 512 MiB allowance for normal Vulkan staging/command buffers.
+pub fn expected_pinned_host_mib(n_cpu_moe: Option<u32>, per_layer_expert_mib: f64) -> u64 {
+    let expert_host = match n_cpu_moe {
+        Some(n) if n > 0 && per_layer_expert_mib > 0.0 => {
+            ((n as f64) * per_layer_expert_mib).ceil() as u64
+        }
+        _ => 0,
+    };
+    expert_host + 512
+}
+
 /// Detect silent WDDM/Vulkan VRAM spill into shared system memory or dedicated VRAM margin violations.
 ///
-/// Note: On Windows Vulkan with MoE CPU offloading (`--n-cpu-moe`), llama.cpp intentionally maps
-/// CPU-resident experts into `Vulkan_Host` (which Windows counts under `Shared Usage`) even when
-/// dedicated VRAM has plenty of free headroom. Therefore, shared memory growth is only classified
-/// as a VRAM spill when dedicated VRAM is simultaneously saturated (within `vram_margin_mib` of
-/// `total_vram_mib`).
+/// On Windows Vulkan with MoE CPU offloading (`--n-cpu-moe`), llama.cpp intentionally maps
+/// CPU-resident experts into `Vulkan_Host`, which Windows counts under `Shared Usage` (+9-11 GiB)
+/// even when dedicated VRAM has ample headroom. To avoid false positives:
+/// - `VramSpill` requires EITHER dedicated VRAM saturation (`free_dedicated <= 300 MiB`) with
+///   shared memory growth, OR unexpected shared memory growth (`>= 512 MiB` above
+///   `expected_pinned_host_mib`) while dedicated VRAM is within the margin.
+/// - `VramMarginExceeded` triggers when dedicated VRAM falls below `vram_margin_mib` without
+///   triggering a spill.
 pub fn detect_memory_pressure(
     before: GpuMemoryUsage,
     after: GpuMemoryUsage,
     total_vram_mib: u64,
     vram_margin_mib: u64,
+    expected_pinned_host_mib: u64,
 ) -> Option<MemoryPressure> {
     if total_vram_mib == 0 {
         return None;
     }
 
     let shared_delta_mib = after.shared_mib.saturating_sub(before.shared_mib);
+    let unexpected_shared_mib = shared_delta_mib.saturating_sub(expected_pinned_host_mib);
     let free_dedicated_mib = total_vram_mib.saturating_sub(after.dedicated_mib);
 
-    // When dedicated VRAM is saturated (at or past the safety margin) AND shared GPU memory
-    // jumped significantly, WDDM is spilling GPU allocations into system RAM.
-    if free_dedicated_mib <= vram_margin_mib && shared_delta_mib >= 384 {
+    // 1. Dedicated VRAM is truly saturated (within ~300 MiB of card total) and shared memory grew.
+    if free_dedicated_mib <= VRAM_SATURATION_HEADROOM_MIB
+        && (unexpected_shared_mib >= 256 || shared_delta_mib >= 384)
+    {
         return Some(MemoryPressure::VramSpill {
             shared_delta_mib,
             dedicated_mib: after.dedicated_mib,
         });
     }
 
+    // 2. Shared memory grew well beyond what pinned CPU-resident experts explain while dedicated
+    //    VRAM is tight (within the safety margin).
+    if unexpected_shared_mib >= UNEXPECTED_SHARED_SPILL_MIB
+        && free_dedicated_mib <= vram_margin_mib.max(VRAM_SATURATION_HEADROOM_MIB)
+    {
+        return Some(MemoryPressure::VramSpill {
+            shared_delta_mib,
+            dedicated_mib: after.dedicated_mib,
+        });
+    }
+
+    // 3. Dedicated VRAM broke the user-configured safety margin (not a spill).
     if vram_margin_mib > 0 && free_dedicated_mib < vram_margin_mib {
         return Some(MemoryPressure::VramMarginExceeded {
             free_dedicated_mib,
@@ -343,40 +381,60 @@ Available devices:
             dedicated_mib: 800,
             shared_mib: 120,
         };
-        // Normal load with Vulkan_Host CPU-resident MoE weights:
-        // 6200 MiB dedicated (1976 MiB free >= 1024), +9500 MiB shared -> NOT a spill
-        let normal_moe_host = GpuMemoryUsage {
-            dedicated_mib: 6200,
-            shared_mib: 9620,
+        // 35 CPU-resident MoE layers at 277.16375 MiB/layer:
+        // expected_pinned = ceil(35 * 277.16375) + 512 = 9701 + 512 = 10213 MiB
+        let expected_pinned_35 = expected_pinned_host_mib(Some(35), 277.16375);
+        assert_eq!(expected_pinned_35, 10213);
+
+        // Case 1 (Pass 4 32K false-positive regression test):
+        // ncmoe=35 mcache=2048 -> 7189 MiB dedicated (987 MiB free > 300), +10000 MiB shared
+        // (all explained by pinned host experts: unexpected_shared = 0).
+        // With margin 600: NOT a spill and NOT margin exceeded!
+        let moe_35_32k = GpuMemoryUsage {
+            dedicated_mib: 7189,
+            shared_mib: 10120,
         };
         assert_eq!(
-            detect_memory_pressure(before, normal_moe_host, 8176, 1024),
+            detect_memory_pressure(before, moe_35_32k, 8176, 600, expected_pinned_35),
             None
         );
-
-        // Spill: dedicated hits 7600 MiB (576 free <= 1024) and shared jumps +600 MiB
-        let spilled = GpuMemoryUsage {
-            dedicated_mib: 7600,
-            shared_mib: 720,
-        };
+        // Same load with margin 1024: dedicated free (987) < 1024 -> VramMarginExceeded, NOT VramSpill!
         assert_eq!(
-            detect_memory_pressure(before, spilled, 8176, 1024),
-            Some(MemoryPressure::VramSpill {
-                shared_delta_mib: 600,
-                dedicated_mib: 7600,
+            detect_memory_pressure(before, moe_35_32k, 8176, 1024, expected_pinned_35),
+            Some(MemoryPressure::VramMarginExceeded {
+                free_dedicated_mib: 987,
+                required_margin_mib: 1024,
             })
         );
 
-        // Margin exceeded without big shared jump: dedicated 7400 (776 free < 1024), shared +100
-        let tight = GpuMemoryUsage {
-            dedicated_mib: 7400,
-            shared_mib: 220,
+        // Case 2 (True saturation spill):
+        // Dedicated hits 7920 MiB (256 MiB free <= 300) and shared jumps +10500 MiB -> VramSpill
+        let saturated_spill = GpuMemoryUsage {
+            dedicated_mib: 7920,
+            shared_mib: 10620,
         };
         assert_eq!(
-            detect_memory_pressure(before, tight, 8176, 1024),
-            Some(MemoryPressure::VramMarginExceeded {
-                free_dedicated_mib: 776,
-                required_margin_mib: 1024,
+            detect_memory_pressure(before, saturated_spill, 8176, 600, expected_pinned_35),
+            Some(MemoryPressure::VramSpill {
+                shared_delta_mib: 10500,
+                dedicated_mib: 7920,
+            })
+        );
+
+        // Case 3 (Unexpected shared spill beyond pinned host experts while tight on margin):
+        // Dense model (expected_pinned = 512), dedicated 7600 (576 free <= 600), shared +1200
+        // (unexpected = 688 >= 512) -> VramSpill
+        let dense_expected = expected_pinned_host_mib(None, 0.0);
+        assert_eq!(dense_expected, 512);
+        let dense_spill = GpuMemoryUsage {
+            dedicated_mib: 7600,
+            shared_mib: 1320,
+        };
+        assert_eq!(
+            detect_memory_pressure(before, dense_spill, 8176, 600, dense_expected),
+            Some(MemoryPressure::VramSpill {
+                shared_delta_mib: 1200,
+                dedicated_mib: 7600,
             })
         );
     }

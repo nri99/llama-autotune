@@ -38,6 +38,7 @@ pub struct WinnerJson {
 pub struct BenchJsonReport {
     pub model: GgufInfo,
     pub hardware: HardwareInfo,
+    pub ctx_size: u32,
     pub score_mode: ScoreMode,
     pub score: f64,
     pub flags: Vec<String>,
@@ -94,16 +95,22 @@ pub fn format_profiles_table(profiles: &[(PathBuf, SavedProfile)]) -> String {
     }
     let mut out = String::new();
     out.push_str(&format!(
-        "{:<40} {:<24} {:<6} {:>7} {:>8} {:>7}\n",
-        "Profile ID", "GPU", "Mode", "Score", "PP t/s", "Gen t/s"
+        "{:<42} {:<22} {:>7} {:<6} {:>7} {:>8} {:>7}\n",
+        "Profile ID", "GPU", "Ctx", "Mode", "Score", "PP t/s", "Gen t/s"
     ));
-    out.push_str(&"-".repeat(98));
+    out.push_str(&"-".repeat(106));
     out.push('\n');
     for (_, p) in profiles {
+        let ctx = if p.ctx_size > 0 {
+            p.ctx_size
+        } else {
+            p.winner.ctx_size
+        };
         out.push_str(&format!(
-            "{:<40} {:<24} {:<6} {:>7.2} {:>8.1} {:>7.1}\n",
-            truncate(&p.profile_id, 40),
-            truncate(&p.gpu_name, 24),
+            "{:<42} {:<22} {:>7} {:<6} {:>7.2} {:>8.1} {:>7.1}\n",
+            truncate(&p.profile_id, 42),
+            truncate(&p.gpu_name, 22),
+            ctx,
             p.score_mode.as_str(),
             p.score,
             p.metrics.cold_pp_tps,

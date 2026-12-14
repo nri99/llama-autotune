@@ -11,7 +11,8 @@ use serde_json::json;
 
 use crate::config::CandidateConfig;
 use crate::hardware::{
-    detect_memory_pressure, query_gpu_memory_usage, query_llama_devices, MemoryPressure,
+    detect_memory_pressure, expected_pinned_host_mib, query_gpu_memory_usage, query_llama_devices,
+    MemoryPressure,
 };
 use crate::scoring::Metrics;
 use crate::search::{FailureKind, MeasurementFailure, Measurer};
@@ -45,6 +46,8 @@ pub struct ServerRunnerOptions {
     pub port: u16,
     pub total_vram_mib: u64,
     pub vram_margin_mib: u64,
+    /// Estimated per-layer MoE expert weight size in MiB (0.0 for dense models).
+    pub per_layer_expert_mib: f64,
     pub startup_timeout: Duration,
     pub request_timeout: Duration,
     /// Target cached context size in tokens for the agent append test (default: 8192).
@@ -162,6 +165,9 @@ impl LlamaServerRunner {
         }
 
         // 2. Check live VRAM safety margin and WDDM shared-memory spill right after loading
+        let n_cpu_moe = extract_flag_u32(flags, &["--n-cpu-moe", "-ncmoe"]);
+        let expected_pinned = expected_pinned_host_mib(n_cpu_moe, self.opts.per_layer_expert_mib);
+
         let after_load_gpu_mem = query_gpu_memory_usage();
         if let (Some(before), Some(after)) = (before_gpu_mem, after_load_gpu_mem) {
             if let Some(pressure) = detect_memory_pressure(
@@ -169,6 +175,7 @@ impl LlamaServerRunner {
                 after,
                 self.opts.total_vram_mib,
                 self.opts.vram_margin_mib,
+                expected_pinned,
             ) {
                 return Err(pressure_to_failure(pressure, started));
             }
@@ -229,6 +236,7 @@ impl LlamaServerRunner {
                 after_req1,
                 self.opts.total_vram_mib,
                 self.opts.vram_margin_mib,
+                expected_pinned,
             ) {
                 return Err(pressure_to_failure(pressure, started));
             }
@@ -510,6 +518,19 @@ fn send_chat(
             })
         }
     }
+}
+
+fn extract_flag_u32(flags: &[String], names: &[&str]) -> Option<u32> {
+    for (idx, tok) in flags.iter().enumerate() {
+        if names.iter().any(|n| tok == n) {
+            if let Some(val) = flags.get(idx + 1) {
+                if let Ok(parsed) = val.parse::<u32>() {
+                    return Some(parsed);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn pressure_to_failure(pressure: MemoryPressure, started: Instant) -> MeasurementFailure {

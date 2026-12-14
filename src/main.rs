@@ -18,7 +18,7 @@ use llama_autotune::runner::{
     is_llama_bench_binary, LlamaBenchRunner, LlamaServerRunner, ServerRunnerOptions,
 };
 use llama_autotune::scoring::{compute_score, ScoreMode};
-use llama_autotune::search::{run_search, SearchOptions};
+use llama_autotune::search::{estimate_per_layer_expert_mib, run_search, SearchOptions};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -177,7 +177,10 @@ fn main() -> ExitCode {
 
             let seed = if let Some(ref prof_path) = seed_profile {
                 match load_profile(prof_path) {
-                    Ok(p) => Some(p.winner),
+                    Ok(mut p) => {
+                        p.winner.ctx_size = ctx_size;
+                        Some(p.winner)
+                    }
                     Err(e) => {
                         eprintln!("Error loading seed profile {}: {e}", prof_path.display());
                         return ExitCode::FAILURE;
@@ -194,6 +197,7 @@ fn main() -> ExitCode {
             } else {
                 None
             };
+            let effective_ctx_size = seed.as_ref().map(|s| s.ctx_size).unwrap_or(ctx_size);
 
             if !cli.json {
                 println!(
@@ -237,13 +241,19 @@ fn main() -> ExitCode {
             }
 
             let search_opts = SearchOptions {
-                ctx_size,
+                ctx_size: effective_ctx_size,
                 score_mode: score,
                 budget: Duration::from_secs(budget_secs),
                 vram_margin_mib,
                 verbose: !cli.json,
                 seed,
                 finalist_repeats,
+            };
+
+            let per_layer_expert_mib = if gguf.is_moe {
+                estimate_per_layer_expert_mib(&gguf)
+            } else {
+                0.0
             };
 
             let outcome = if is_llama_bench_binary(&server) {
@@ -262,6 +272,7 @@ fn main() -> ExitCode {
                     port,
                     total_vram_mib,
                     vram_margin_mib,
+                    per_layer_expert_mib,
                     startup_timeout: Duration::from_secs(120),
                     request_timeout: Duration::from_secs(180),
                     agent_context_tokens: agent_context,
@@ -284,8 +295,12 @@ fn main() -> ExitCode {
                     let env_vars = win.config.env_vars();
 
                     if !no_save {
-                        let profile_id =
-                            build_profile_id(&gguf, model_filename, &hw.primary_gpu_name());
+                        let profile_id = build_profile_id(
+                            &gguf,
+                            model_filename,
+                            &hw.primary_gpu_name(),
+                            win.config.ctx_size,
+                        );
                         let profile = SavedProfile {
                             profile_id,
                             model_name: gguf
@@ -296,6 +311,7 @@ fn main() -> ExitCode {
                             model_architecture: gguf.architecture.clone(),
                             is_moe: gguf.is_moe,
                             gpu_name: hw.primary_gpu_name(),
+                            ctx_size: win.config.ctx_size,
                             score_mode: score,
                             score: win_score,
                             winner: win.config.clone(),
@@ -452,9 +468,17 @@ fn main() -> ExitCode {
             };
             let hw = detect_hardware(&server);
 
-            // Ensure `-c` is present if the user didn't pass one in extra_args
-            let has_ctx = extra_args.iter().any(|a| a == "-c" || a == "--ctx-size");
-            if !has_ctx {
+            // Ensure `-c` is forwarded to llama-server; if the user already passed `-c` in
+            // extra_args, honor that value as the effective context size.
+            let mut effective_ctx_size = ctx_size;
+            if let Some(pos) = extra_args
+                .iter()
+                .position(|a| a == "-c" || a == "--ctx-size")
+            {
+                if let Some(val) = extra_args.get(pos + 1).and_then(|v| v.parse::<u32>().ok()) {
+                    effective_ctx_size = val;
+                }
+            } else {
                 extra_args.push("-c".into());
                 extra_args.push(ctx_size.to_string());
             }
@@ -465,25 +489,32 @@ fn main() -> ExitCode {
             }
 
             let total_vram_mib = hw.primary_gpu().map(|g| g.total_vram_mib).unwrap_or(0);
+            let per_layer_expert_mib = if gguf.is_moe {
+                estimate_per_layer_expert_mib(&gguf)
+            } else {
+                0.0
+            };
             let runner = LlamaServerRunner::new(ServerRunnerOptions {
                 server_path: server,
                 model_path: model,
                 port,
                 total_vram_mib,
                 vram_margin_mib,
+                per_layer_expert_mib,
                 startup_timeout: Duration::from_secs(120),
                 request_timeout: Duration::from_secs(180),
                 agent_context_tokens: agent_context,
                 gen_tokens,
             });
 
-            match runner.measure_flags(&extra_args, &env_vars, ctx_size) {
+            match runner.measure_flags(&extra_args, &env_vars, effective_ctx_size) {
                 Ok(metrics) => {
                     let score_val = compute_score(&metrics, score);
                     if cli.json {
                         let report = BenchJsonReport {
                             model: gguf,
                             hardware: hw,
+                            ctx_size: effective_ctx_size,
                             score_mode: score,
                             score: score_val,
                             flags: extra_args,

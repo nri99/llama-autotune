@@ -18,6 +18,8 @@ pub struct SavedProfile {
     pub model_architecture: String,
     pub is_moe: bool,
     pub gpu_name: String,
+    #[serde(default)]
+    pub ctx_size: u32,
     pub score_mode: ScoreMode,
     pub score: f64,
     pub winner: CandidateConfig,
@@ -28,8 +30,14 @@ pub struct SavedProfile {
     pub hardware: HardwareInfo,
 }
 
-/// Build a stable, filesystem-safe profile identifier from model identity and primary GPU name.
-pub fn build_profile_id(model: &GgufInfo, model_filename: &str, gpu_name: &str) -> String {
+/// Build a stable, filesystem-safe profile identifier from model identity, primary GPU name,
+/// and target context size (`-c`) so profiles are stored per context size.
+pub fn build_profile_id(
+    model: &GgufInfo,
+    model_filename: &str,
+    gpu_name: &str,
+    ctx_size: u32,
+) -> String {
     let model_slug = sanitize_slug(
         model
             .name
@@ -39,7 +47,7 @@ pub fn build_profile_id(model: &GgufInfo, model_filename: &str, gpu_name: &str) 
     );
     let gpu_slug = sanitize_slug(gpu_name);
     let hash_prefix: String = model.file_hash.chars().take(8).collect();
-    format!("{model_slug}-{hash_prefix}--{gpu_slug}")
+    format!("{model_slug}-{hash_prefix}--{gpu_slug}--c{ctx_size}")
 }
 
 fn sanitize_slug(input: &str) -> String {
@@ -133,13 +141,22 @@ mod tests {
     }
 
     #[test]
-    fn builds_clean_profile_id() {
-        let id = build_profile_id(&sample_gguf(), "model.gguf", "AMD Radeon RX 6650 XT");
-        assert_eq!(id, "qwen3-moe-35b-01234567--amd-radeon-rx-6650-xt");
+    fn builds_clean_profile_id_per_context_size() {
+        let id_16k = build_profile_id(&sample_gguf(), "model.gguf", "AMD Radeon RX 6650 XT", 16384);
+        let id_32k = build_profile_id(&sample_gguf(), "model.gguf", "AMD Radeon RX 6650 XT", 32768);
+        assert_eq!(
+            id_16k,
+            "qwen3-moe-35b-01234567--amd-radeon-rx-6650-xt--c16384"
+        );
+        assert_eq!(
+            id_32k,
+            "qwen3-moe-35b-01234567--amd-radeon-rx-6650-xt--c32768"
+        );
+        assert_ne!(id_16k, id_32k);
     }
 
     #[test]
-    fn saves_and_reloads_profiles() {
+    fn saves_and_reloads_profiles_per_context_size() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let cfg = CandidateConfig {
             ctx_size: 16384,
@@ -156,18 +173,19 @@ mod tests {
             op_offload_min_batch: Some(64),
         };
         let profile = SavedProfile {
-            profile_id: "qwen3-moe-35b-01234567--amd-radeon-rx-6650-xt".into(),
+            profile_id: "qwen3-moe-35b-01234567--amd-radeon-rx-6650-xt--c16384".into(),
             model_name: "Qwen3-MoE 35B".into(),
             model_file_hash: "0123456789abcdef".into(),
             model_architecture: "qwen3moe".into(),
             is_moe: true,
             gpu_name: "AMD Radeon RX 6650 XT".into(),
+            ctx_size: 16384,
             score_mode: ScoreMode::Agent,
             score: 72.5,
             server_flags: cfg.to_server_flags(),
             env_vars: cfg.env_vars(),
             command: "llama-server -m model.gguf ...".into(),
-            winner: cfg,
+            winner: cfg.clone(),
             metrics: Metrics {
                 cold_pp_tps: 350.0,
                 gen_tps: 20.5,
@@ -192,16 +210,25 @@ mod tests {
             },
         };
 
-        let saved_path = save_profile(tmp.path(), &profile).expect("save");
+        let mut profile_32k = profile.clone();
+        profile_32k.profile_id = "qwen3-moe-35b-01234567--amd-radeon-rx-6650-xt--c32768".into();
+        profile_32k.ctx_size = 32768;
+        profile_32k.winner.ctx_size = 32768;
+
+        let saved_path = save_profile(tmp.path(), &profile).expect("save 16k");
+        let saved_32k = save_profile(tmp.path(), &profile_32k).expect("save 32k");
         assert!(saved_path.exists());
+        assert!(saved_32k.exists());
 
         let loaded = load_profile(&saved_path).expect("load");
         assert_eq!(loaded.profile_id, profile.profile_id);
-        assert_eq!(loaded.winner, profile.winner);
+        assert_eq!(loaded.ctx_size, 16384);
+        assert_eq!(loaded.winner, cfg);
         assert_eq!(loaded.score, 72.5);
 
         let all = list_profiles(tmp.path()).expect("list");
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].1.model_name, "Qwen3-MoE 35B");
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].1.ctx_size, 16384);
+        assert_eq!(all[1].1.ctx_size, 32768);
     }
 }
