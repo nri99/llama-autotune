@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::{CandidateConfig, FlashAttn, KvCacheType, LoadMode};
 use crate::gguf::GgufInfo;
 use crate::hardware::{
-    check_ram_sufficiency, estimate_required_ram_mib, query_available_ram_mib, HardwareInfo,
+    check_ram_sufficiency, estimate_required_ram_mib, must_use_mmap, query_available_ram_mib,
+    HardwareInfo,
 };
 use crate::scoring::{compute_score, Metrics, ScoreMode};
 
@@ -254,6 +255,37 @@ pub fn run_search<M: Measurer>(
     let usable_vram = usable_vram_mib(hw, opts.vram_margin_mib);
     let initial_cache = default_moe_cache_mib(usable_vram);
 
+    let total_model_bytes = opts.total_model_bytes.max(model.file_size_bytes);
+    let avail_ram_for_mode = opts
+        .fake_available_ram_mib
+        .or_else(|| {
+            if opts.check_live_ram {
+                query_available_ram_mib()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(hw.available_ram_mib);
+    let force_mmap = must_use_mmap(
+        total_model_bytes,
+        model.block_count,
+        if model.is_moe {
+            Some(estimate_initial_n_cpu_moe(
+                model,
+                usable_vram,
+                opts.ctx_size,
+                initial_cache,
+            ))
+        } else {
+            None
+        },
+        usable_vram,
+        opts.ctx_size,
+        hw.total_ram_mib,
+        avail_ram_for_mode,
+        opts.min_free_ram_mib,
+    );
+
     let mut runner = SearchState {
         measurer,
         opts,
@@ -268,11 +300,16 @@ pub fn run_search<M: Measurer>(
         avg_trial_secs: 90,
         model_layers: model.block_count,
         usable_vram_mib: usable_vram,
+        total_ram_mib: hw.total_ram_mib,
+        total_model_bytes,
     };
 
     // Seeded hill-climb mode: always measure the user's seed first, explore neighbours around
     // best-so-far, and verify finalists with 3x median runs against measured run-to-run spread.
-    if let Some(seed_cfg) = opts.seed.clone() {
+    if let Some(mut seed_cfg) = opts.seed.clone() {
+        if force_mmap && seed_cfg.load_mode == LoadMode::None {
+            seed_cfg.load_mode = LoadMode::Mmap;
+        }
         return run_seeded_hill_climb(runner, seed_cfg, model, usable_vram);
     }
 
@@ -301,7 +338,11 @@ pub fn run_search<M: Measurer>(
         cache_type_k: KvCacheType::F16,
         cache_type_v: KvCacheType::F16,
         spec_ngram_mod: false,
-        load_mode: LoadMode::None,
+        load_mode: if force_mmap {
+            LoadMode::Mmap
+        } else {
+            LoadMode::None
+        },
         op_offload_min_batch: None,
     };
 
@@ -548,7 +589,7 @@ pub fn run_search<M: Measurer>(
             q8.cache_type_v = KvCacheType::Q8_0;
             runner.try_candidate("kv-cache", q8, false);
         }
-        if !runner.out_of_budget() {
+        if !runner.out_of_budget() && !force_mmap {
             if let Some(mut lm) = runner.best_config() {
                 lm.load_mode = match lm.load_mode {
                     LoadMode::None => LoadMode::Mmap,
@@ -952,6 +993,8 @@ struct SearchState<'a, M: Measurer> {
     avg_trial_secs: u64,
     model_layers: u32,
     usable_vram_mib: u64,
+    total_ram_mib: u64,
+    total_model_bytes: u64,
 }
 
 impl<'a, M: Measurer> SearchState<'a, M> {
@@ -1088,11 +1131,13 @@ impl<'a, M: Measurer> SearchState<'a, M> {
         // Pre-flight RAM check for this specific candidate before spawning llama-server
         if let Some(avail_ram) = self.current_available_ram_mib() {
             let req_ram = estimate_required_ram_mib(
-                self.opts.total_model_bytes,
+                self.total_model_bytes,
                 self.model_layers,
                 config.n_cpu_moe,
                 self.usable_vram_mib,
                 config.ctx_size,
+                self.total_ram_mib,
+                config.load_mode,
                 self.opts.min_free_ram_mib,
             );
             if let Err(msg) = check_ram_sufficiency(avail_ram, req_ram, self.opts.min_free_ram_mib)
@@ -1897,8 +1942,10 @@ mod tests {
         )
         .unwrap();
         let model = fake_moe_model_13gb();
-        // Required RAM for 35B MoE at ncmoe=36, ctx=32768, margin=4096 is 15098 MiB.
-        // Give fake_available_ram_mib = 12000 MiB (above 4096 margin, below 15098 needed).
+        // Required RAM for 35B MoE at ncmoe=36, ctx=32768, margin=4096:
+        // - LoadMode::None -> 15098 MiB
+        // - LoadMode::Mmap -> min(9978, 8192) + 1024 + 4096 = 13312 MiB
+        // Give fake_available_ram_mib = 12000 MiB (above 4096 margin, below 13312 mmap requirement).
         let opts = SearchOptions {
             ctx_size: 32768,
             score_mode: ScoreMode::Agent,
@@ -1967,5 +2014,77 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("available RAM fell below margin"));
+    }
+
+    #[test]
+    fn large_62gb_model_forces_mmap_and_never_tries_load_mode_none() {
+        struct AssertMmapMeasurer {
+            calls: usize,
+        }
+        impl Measurer for AssertMmapMeasurer {
+            fn measure(&mut self, cfg: &CandidateConfig) -> Result<Metrics, MeasurementFailure> {
+                assert_eq!(
+                    cfg.load_mode,
+                    LoadMode::Mmap,
+                    "62 GB model on 32 GB RAM must NEVER use --load-mode none"
+                );
+                self.calls += 1;
+                Ok(Metrics {
+                    cold_pp_tps: 120.0,
+                    gen_tps: 10.5,
+                    agent_append_ms: Some(1500.0),
+                    agent_append_tokens: Some(64),
+                    agent_cached_tokens: Some(8000),
+                    free_vram_mib_loaded: Some(1200),
+                    elapsed_secs: 0.05,
+                })
+            }
+        }
+
+        let model_62gb = GgufInfo {
+            version: 3,
+            tensor_count: 600,
+            metadata_kv_count: 25,
+            file_size_bytes: 62 * 1024 * 1024 * 1024, // 62 GiB (3-part total)
+            file_hash: "feedface12345678".into(),
+            architecture: "qwen35moe".into(),
+            name: Some("Synthetic-62GB-MoE".into()),
+            size_label: Some("397B-A17B".into()),
+            parameter_count: None,
+            file_type: Some(18),
+            block_count: 60,
+            context_length: Some(32768),
+            embedding_length: Some(4096),
+            expert_count: 256,
+            expert_used_count: 8,
+            is_moe: true,
+        };
+        let hw = fake_hw_8gb(); // 32768 MiB RAM, 8176 MiB VRAM
+        let opts = SearchOptions {
+            ctx_size: 32768,
+            score_mode: ScoreMode::Agent,
+            budget: Duration::from_secs(60),
+            vram_margin_mib: 600,
+            verbose: false,
+            seed: None,
+            finalist_repeats: 1,
+            deadline: None,
+            require_idle_mins: None,
+            busy_file: None,
+            check_competing_procs: false,
+            min_free_ram_mib: 4096,
+            total_model_bytes: model_62gb.file_size_bytes,
+            check_live_ram: false,
+            fake_available_ram_mib: Some(22_000), // 22 GB free >= 13312 MiB mmap need
+        };
+
+        let mut measurer = AssertMmapMeasurer { calls: 0 };
+        let outcome = run_search(&mut measurer, &model_62gb, &hw, &opts);
+        assert!(
+            measurer.calls > 0,
+            "62 GB model should be attempted, not skipped"
+        );
+        let winner = outcome.winner().expect("should produce a winner");
+        assert_eq!(winner.config.load_mode, LoadMode::Mmap);
     }
 }

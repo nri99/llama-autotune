@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 
 use llama_autotune::apply::apply_to_ruvo_settings;
-use llama_autotune::config::CandidateConfig;
+use llama_autotune::config::{CandidateConfig, LoadMode};
 use llama_autotune::gguf::inspect_gguf;
 use llama_autotune::hardware::{
-    check_ram_sufficiency, detect_hardware, estimate_required_ram_mib, preflight_check_files,
-    query_available_ram_mib, DEFAULT_MIN_FREE_RAM_MIB,
+    check_ram_sufficiency, detect_hardware, estimate_required_ram_mib, must_use_mmap,
+    preflight_check_files, query_available_ram_mib, DEFAULT_MIN_FREE_RAM_MIB,
 };
 use llama_autotune::output::{
     format_profiles_table, format_trials_table, BenchJsonReport, TuneJsonReport, WinnerJson,
@@ -283,7 +283,7 @@ fn main() -> ExitCode {
                 eprintln!("Skipped: {reason}");
                 return ExitCode::from(EXIT_SKIPPED);
             }
-            let gguf = match inspect_gguf(&model) {
+            let mut gguf = match inspect_gguf(&model) {
                 Ok(g) => g,
                 Err(e) => {
                     eprintln!("Error inspecting GGUF {}: {e}", model.display());
@@ -292,6 +292,7 @@ fn main() -> ExitCode {
             };
             let hw = detect_hardware(&server);
             let total_model_bytes = total_multipart_gguf_bytes(&model);
+            gguf.file_size_bytes = total_model_bytes;
             let usable_vram = usable_vram_mib(&hw, vram_margin_mib);
 
             let seed = if let Some(ref prof_path) = seed_profile {
@@ -319,12 +320,28 @@ fn main() -> ExitCode {
             let effective_ctx_size = seed.as_ref().map(|s| s.ctx_size).unwrap_or(ctx_size);
 
             if let Some(avail_ram) = query_available_ram_mib() {
+                let preflight_mode = if must_use_mmap(
+                    total_model_bytes,
+                    gguf.block_count,
+                    seed.as_ref().and_then(|s| s.n_cpu_moe),
+                    usable_vram,
+                    effective_ctx_size,
+                    hw.total_ram_mib,
+                    avail_ram,
+                    min_free_ram_mib,
+                ) {
+                    LoadMode::Mmap
+                } else {
+                    seed.as_ref().map(|s| s.load_mode).unwrap_or(LoadMode::None)
+                };
                 let req_ram = estimate_required_ram_mib(
                     total_model_bytes,
                     gguf.block_count,
                     seed.as_ref().and_then(|s| s.n_cpu_moe),
                     usable_vram,
                     effective_ctx_size,
+                    hw.total_ram_mib,
+                    preflight_mode,
                     min_free_ram_mib,
                 );
                 if let Err(reason) = check_ram_sufficiency(avail_ram, req_ram, min_free_ram_mib) {
@@ -615,7 +632,7 @@ fn main() -> ExitCode {
                 eprintln!("Skipped: {reason}");
                 return ExitCode::from(EXIT_SKIPPED);
             }
-            let gguf = match inspect_gguf(&model) {
+            let mut gguf = match inspect_gguf(&model) {
                 Ok(g) => g,
                 Err(e) => {
                     eprintln!("Error inspecting GGUF {}: {e}", model.display());
@@ -624,6 +641,7 @@ fn main() -> ExitCode {
             };
             let hw = detect_hardware(&server);
             let total_model_bytes = total_multipart_gguf_bytes(&model);
+            gguf.file_size_bytes = total_model_bytes;
             let usable_vram = usable_vram_mib(&hw, vram_margin_mib);
 
             // Ensure `-c` is forwarded to llama-server; if the user already passed `-c` in
@@ -647,12 +665,26 @@ fn main() -> ExitCode {
                     .position(|a| a == "--n-cpu-moe" || a == "-ncmoe")
                     .and_then(|pos| extra_args.get(pos + 1))
                     .and_then(|v| v.parse::<u32>().ok());
+                let bench_load_mode = extra_args
+                    .iter()
+                    .position(|a| a == "--load-mode" || a == "-lm")
+                    .and_then(|pos| extra_args.get(pos + 1))
+                    .map(|v| {
+                        if v.eq_ignore_ascii_case("none") {
+                            LoadMode::None
+                        } else {
+                            LoadMode::Mmap
+                        }
+                    })
+                    .unwrap_or(LoadMode::Mmap);
                 let req_ram = estimate_required_ram_mib(
                     total_model_bytes,
                     gguf.block_count,
                     ncmoe,
                     usable_vram,
                     effective_ctx_size,
+                    hw.total_ram_mib,
+                    bench_load_mode,
                     min_free_ram_mib,
                 );
                 if let Err(reason) = check_ram_sufficiency(avail_ram, req_ram, min_free_ram_mib) {
@@ -817,8 +849,9 @@ fn main() -> ExitCode {
             let mut inspected: Vec<(PathBuf, llama_autotune::gguf::GgufInfo, u64)> = Vec::new();
             for p in discovered {
                 match inspect_gguf(&p) {
-                    Ok(info) => {
+                    Ok(mut info) => {
                         let total_bytes = total_multipart_gguf_bytes(&p);
+                        info.file_size_bytes = total_bytes;
                         inspected.push((p, info, total_bytes));
                     }
                     Err(e) => {
@@ -1046,14 +1079,31 @@ fn main() -> ExitCode {
                         cfg
                     });
 
-                    // Pre-flight RAM check before loading this model
+                    // Pre-flight RAM check before loading this model (uses mmap working-set
+                    // allowance automatically when model weights exceed available RAM)
                     if let Some(avail_ram) = query_available_ram_mib() {
+                        let preflight_mode = if must_use_mmap(
+                            *total_model_bytes,
+                            gguf.block_count,
+                            seed.as_ref().and_then(|s| s.n_cpu_moe),
+                            usable_vram,
+                            ctx_size,
+                            hw.total_ram_mib,
+                            avail_ram,
+                            min_free_ram_mib,
+                        ) {
+                            LoadMode::Mmap
+                        } else {
+                            seed.as_ref().map(|s| s.load_mode).unwrap_or(LoadMode::None)
+                        };
                         let req_ram = estimate_required_ram_mib(
                             *total_model_bytes,
                             gguf.block_count,
                             seed.as_ref().and_then(|s| s.n_cpu_moe),
                             usable_vram,
                             ctx_size,
+                            hw.total_ram_mib,
+                            preflight_mode,
                             min_free_ram_mib,
                         );
                         if let Err(reason) =

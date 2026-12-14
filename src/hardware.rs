@@ -4,6 +4,8 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 use sysinfo::System;
 
+use crate::config::LoadMode;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GpuDevice {
     pub id: String,
@@ -204,18 +206,19 @@ pub const DEFAULT_MIN_FREE_RAM_MIB: u64 = 4096;
 /// Estimate the system RAM (MiB) required to safely load and run a model/candidate,
 /// including `min_free_ram_mib` kept free for the OS and user applications.
 ///
-/// - `total_model_bytes`: total on-disk model size (summing all shards for multi-part GGUFs)
-/// - `n_layers`: model block count
-/// - `n_cpu_moe`: if `Some(n)`, CPU-resident MoE expert fraction `(n / n_layers) * 0.85 * model_mib`
-/// - `usable_vram_mib`: GPU VRAM available for weights (free VRAM minus VRAM margin)
-/// - `ctx_size`: target context size (for host KV/compute/staging buffers)
-/// - `min_free_ram_mib`: safety margin of physical RAM to keep free
+/// - When `load_mode == LoadMode::None`, all CPU-resident model weights must fit in physical RAM.
+/// - When `load_mode == LoadMode::Mmap`, weights page in from disk on demand, so only a working-set
+///   allowance (`min(ram_weights_mib, 25% of total_ram_mib)`) + host KV/compute buffers +
+///   `min_free_ram_mib` is required up front (with mid-run RAM re-checks as the ongoing guard).
+#[allow(clippy::too_many_arguments)]
 pub fn estimate_required_ram_mib(
     total_model_bytes: u64,
     n_layers: u32,
     n_cpu_moe: Option<u32>,
     usable_vram_mib: u64,
     ctx_size: u32,
+    total_ram_mib: u64,
+    load_mode: LoadMode,
     min_free_ram_mib: u64,
 ) -> u64 {
     let model_mib = total_model_bytes / (1024 * 1024);
@@ -228,9 +231,44 @@ pub fn estimate_required_ram_mib(
     };
     // Host compute/staging/KV buffers: 512 MiB base + 16 MiB per 1K context
     let host_buffers_mib = 512 + ((ctx_size as u64) / 1024) * 16;
-    ram_weights_mib
+
+    let resident_weights_mib = match load_mode {
+        LoadMode::None => ram_weights_mib,
+        LoadMode::Mmap => {
+            let working_set_cap = (total_ram_mib / 4).max(1024);
+            ram_weights_mib.min(working_set_cap)
+        }
+    };
+
+    resident_weights_mib
         .saturating_add(host_buffers_mib)
         .saturating_add(min_free_ram_mib)
+}
+
+/// Returns `true` if the model's CPU-resident weights do NOT fit in `available_ram_mib` under
+/// `--load-mode none`, meaning `--load-mode mmap` MUST be used (never `none`).
+#[allow(clippy::too_many_arguments)]
+pub fn must_use_mmap(
+    total_model_bytes: u64,
+    n_layers: u32,
+    n_cpu_moe: Option<u32>,
+    usable_vram_mib: u64,
+    ctx_size: u32,
+    total_ram_mib: u64,
+    available_ram_mib: u64,
+    min_free_ram_mib: u64,
+) -> bool {
+    let req_none = estimate_required_ram_mib(
+        total_model_bytes,
+        n_layers,
+        n_cpu_moe,
+        usable_vram_mib,
+        ctx_size,
+        total_ram_mib,
+        LoadMode::None,
+        min_free_ram_mib,
+    );
+    req_none > available_ram_mib
 }
 
 /// Check whether `available_ram_mib` satisfies `required_ram_mib`.
@@ -664,28 +702,93 @@ Buffers:          512000 kB
 
     #[test]
     fn estimates_required_ram_and_checks_sufficiency() {
-        // Case 1: 35B MoE (13043 MiB, 40 layers, ncmoe=36, ctx=32768, margin=4096)
+        let total_ram_32g = 32_768u64; // 32 GiB
+
+        // Case 1: 35B MoE (13043 MiB, 40 layers, ncmoe=36, ctx=32768, margin=4096) with LoadMode::None
         // ram_weights = ceil(13043 * 0.85 * 36 / 40) = ceil(9977.895) = 9978 MiB
         // host_buffers = 512 + 32 * 16 = 1024 MiB
-        // total required = 9978 + 1024 + 4096 = 15098 MiB
-        let req_moe =
-            estimate_required_ram_mib(13043 * 1024 * 1024, 40, Some(36), 6778, 32768, 4096);
-        assert_eq!(req_moe, 15098);
-        assert!(check_ram_sufficiency(16000, req_moe, 4096).is_ok());
-        assert!(check_ram_sufficiency(14000, req_moe, 4096).is_err());
+        // total required (none) = 9978 + 1024 + 4096 = 15098 MiB
+        let req_moe_none = estimate_required_ram_mib(
+            13043 * 1024 * 1024,
+            40,
+            Some(36),
+            6778,
+            32768,
+            total_ram_32g,
+            LoadMode::None,
+            4096,
+        );
+        assert_eq!(req_moe_none, 15098);
+        assert!(check_ram_sufficiency(16000, req_moe_none, 4096).is_ok());
+        assert!(check_ram_sufficiency(14000, req_moe_none, 4096).is_err());
 
-        // Case 2: 70B dense (40000 MiB, usable_vram=6778, ctx=32768, margin=4096)
-        // ram_weights = 40000 - 6778 = 33222 MiB
-        // host_buffers = 1024 MiB
-        // total required = 33222 + 1024 + 4096 = 38342 MiB
-        let req_70b = estimate_required_ram_mib(40000 * 1024 * 1024, 80, None, 6778, 32768, 4096);
-        assert_eq!(req_70b, 38342);
-        assert!(check_ram_sufficiency(24000, req_70b, 4096).is_err());
+        // Case 2: 62 GB goal model (63488 MiB, 3-part GGUF) on 32 GB RAM + 8 GB VRAM (~6778 MiB usable)
+        // at ctx=32768, margin=4096:
+        // - LoadMode::None: ram_weights = 63488 - 6778 = 56710 MiB, host = 1024, margin = 4096
+        //   -> 61830 MiB > 22000 MiB available -> must_use_mmap == true!
+        let bytes_62gb = 62 * 1024 * 1024 * 1024u64; // 63488 MiB
+        let req_62g_none = estimate_required_ram_mib(
+            bytes_62gb,
+            60,
+            None,
+            6778,
+            32768,
+            total_ram_32g,
+            LoadMode::None,
+            4096,
+        );
+        assert_eq!(req_62g_none, 61830);
+        assert!(must_use_mmap(
+            bytes_62gb,
+            60,
+            None,
+            6778,
+            32768,
+            total_ram_32g,
+            22_000,
+            4096
+        ));
+
+        // - LoadMode::Mmap: working_set = min(56710, 32768 / 4) = 8192 MiB
+        //   host_buffers = 1024 MiB, margin = 4096 MiB -> total = 13312 MiB!
+        //   Fits cleanly in 22000 MiB available RAM, skipped if only 10000 MiB available!
+        let req_62g_mmap = estimate_required_ram_mib(
+            bytes_62gb,
+            60,
+            None,
+            6778,
+            32768,
+            total_ram_32g,
+            LoadMode::Mmap,
+            4096,
+        );
+        assert_eq!(req_62g_mmap, 13312);
+        assert!(check_ram_sufficiency(22_000, req_62g_mmap, 4096).is_ok());
+        assert!(check_ram_sufficiency(10_000, req_62g_mmap, 4096).is_err());
 
         // Case 3: Small 4B model (3000 MiB) fits in 6778 MiB VRAM -> ram_weights = 0
         // host_buffers (16K) = 512 + 16 * 16 = 768 MiB -> total required = 4864 MiB
-        let req_small = estimate_required_ram_mib(3000 * 1024 * 1024, 24, None, 6778, 16384, 4096);
+        let req_small = estimate_required_ram_mib(
+            3000 * 1024 * 1024,
+            24,
+            None,
+            6778,
+            16384,
+            total_ram_32g,
+            LoadMode::None,
+            4096,
+        );
         assert_eq!(req_small, 4864);
+        assert!(!must_use_mmap(
+            3000 * 1024 * 1024,
+            24,
+            None,
+            6778,
+            16384,
+            total_ram_32g,
+            22_000,
+            4096
+        ));
     }
 
     #[test]
