@@ -376,7 +376,8 @@ impl SweepGoal {
     }
 }
 
-/// Parse a GGUF `general.size_label` (e.g. `"35B-A3B"`, `"7.5B"`, `"500M"`) into total parameter count.
+/// Parse a GGUF `general.size_label` (e.g. `"35B-A3B"`, `"7.5B"`, `"500M"`, `"8x7B"`, `"512x56B"`)
+/// into total parameter count.
 pub fn parse_size_label_params(label: &str) -> Option<u64> {
     let trimmed = label.trim();
     let token = trimmed.split(['-', '_', ' ']).next()?;
@@ -389,11 +390,25 @@ pub fn parse_size_label_params(label: &str) -> Option<u64> {
         'K' => (&token[..token.len() - 1], 1_000.0_f64),
         _ => return None,
     };
-    let val: f64 = num_str.parse().ok()?;
-    if val <= 0.0 {
+    let val = if let Some((lhs, rhs)) = num_str.split_once(['x', 'X']) {
+        let count: f64 = lhs.parse().ok()?;
+        let per_part: f64 = rhs.parse().ok()?;
+        if count <= 0.0 || per_part <= 0.0 {
+            return None;
+        }
+        count * per_part
+    } else {
+        let v: f64 = num_str.parse().ok()?;
+        if v <= 0.0 {
+            return None;
+        }
+        v
+    };
+    let scaled = val * mult;
+    if !scaled.is_finite() || scaled <= 0.0 {
         return None;
     }
-    Some((val * mult).round() as u64)
+    Some(scaled.min(u64::MAX as f64).round() as u64)
 }
 
 /// Sum the total byte size of a GGUF model, including all sibling shards if it is a multi-part
@@ -760,6 +775,9 @@ mod tests {
         assert_eq!(parse_size_label_params("35B-A3B"), Some(35_000_000_000));
         assert_eq!(parse_size_label_params("7.5B"), Some(7_500_000_000));
         assert_eq!(parse_size_label_params("500M"), Some(500_000_000));
+        assert_eq!(parse_size_label_params("8x7B"), Some(56_000_000_000));
+        assert_eq!(parse_size_label_params("512x56B"), Some(28_672_000_000_000));
+        assert_eq!(parse_size_label_params("A3B"), None);
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let p1 = tmp.path().join("Big-70B-00001-of-00002.gguf");
@@ -794,10 +812,37 @@ mod tests {
         };
 
         let models = vec![
-            (tmp.path().join("small.gguf"), small_info, 4_000u64),
-            (p1, big_info, 2_500u64),
+            (tmp.path().join("small.gguf"), small_info.clone(), 4_000u64),
+            (p1.clone(), big_info.clone(), 2_500u64),
         ];
         assert_eq!(select_largest_model(&models), Some(1));
+
+        // NxSize MoE label (e.g. "512x56B") beats "35B-A3B", and ties break by multi-part bytes
+        let moe_35b = GgufInfo {
+            name: Some("MoE-35B".into()),
+            size_label: Some("35B-A3B".into()),
+            ..small_info.clone()
+        };
+        let moe_huge_a = GgufInfo {
+            name: Some("Huge-MoE".into()),
+            size_label: Some("512x56B".into()),
+            ..small_info.clone()
+        };
+        let moe_huge_b = moe_huge_a.clone();
+        let moe_models = vec![
+            (tmp.path().join("m35.gguf"), moe_35b, 13_600_000_000u64),
+            (
+                tmp.path().join("huge-p192.gguf"),
+                moe_huge_a,
+                45_300_000_000u64,
+            ),
+            (
+                tmp.path().join("huge-full.gguf"),
+                moe_huge_b,
+                66_300_000_000u64,
+            ),
+        ];
+        assert_eq!(select_largest_model(&moe_models), Some(2));
     }
 
     #[test]
