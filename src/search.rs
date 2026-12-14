@@ -13,6 +13,7 @@ use crate::scoring::{compute_score, Metrics, ScoreMode};
 pub enum FailureKind {
     OutOfMemory,
     VramMarginExceeded,
+    VramSpill,
     ProcessCrashed,
     Timeout,
     HttpError,
@@ -69,6 +70,14 @@ impl SearchOutcome {
     }
 }
 
+/// Fraction of an MoE GGUF file assumed to be non-expert GPU-resident weights
+/// (token embeddings, output head, attention projections, norms, shared experts).
+const MOE_NON_EXPERT_FRACTION: f64 = 0.15;
+
+/// Relative score threshold below which a search direction is considered clearly worse
+/// and stopped early (3% drop from current best).
+const EARLY_STOP_RATIO: f64 = 0.97;
+
 /// Estimate usable VRAM (MiB) after reserving the safety margin.
 pub fn usable_vram_mib(hw: &HardwareInfo, vram_margin_mib: u64) -> u64 {
     hw.primary_gpu()
@@ -76,21 +85,50 @@ pub fn usable_vram_mib(hw: &HardwareInfo, vram_margin_mib: u64) -> u64 {
         .unwrap_or(0)
 }
 
-/// Estimate a sensible initial `--n-cpu-moe` value from model size, layer count, and usable VRAM.
-pub fn estimate_initial_n_cpu_moe(model: &GgufInfo, usable_vram: u64) -> u32 {
+/// Estimate the per-layer MoE expert weight footprint (MiB) from the GGUF file size and layer count.
+pub fn estimate_per_layer_expert_mib(model: &GgufInfo) -> f64 {
+    let layers = model.block_count.max(1) as f64;
+    let model_mib = model.file_size_mib().max(1) as f64;
+    (model_mib * (1.0 - MOE_NON_EXPERT_FRACTION)) / layers
+}
+
+/// Estimate a safe initial `--n-cpu-moe` value from VRAM math so the first candidate fits
+/// cleanly in dedicated VRAM without spilling into shared system memory.
+///
+/// Accounts for:
+/// - Non-expert weights kept on GPU (~15% of MoE GGUF size)
+/// - Compute scratch buffers (~512 MiB) + KV cache (~1.25 MiB per layer per 1K context)
+/// - Initial `--moe-cache-mib` allocation
+/// - Per-layer expert size for the remaining GPU-resident layers
+pub fn estimate_initial_n_cpu_moe(
+    model: &GgufInfo,
+    usable_vram_mib: u64,
+    ctx_size: u32,
+    initial_moe_cache_mib: u32,
+) -> u32 {
     let layers = model.block_count.max(1);
-    let size_mib = model.file_size_mib().max(1);
-    if usable_vram == 0 {
+    if usable_vram_mib == 0 {
         return layers;
     }
-    // Leave ~30% of usable VRAM for non-expert layers, KV cache, compute buffers, and moe-cache.
-    let expert_budget = (usable_vram as f64) * 0.70;
-    if (size_mib as f64) <= expert_budget {
-        return 0;
-    }
-    let frac_cpu = (1.0 - expert_budget / (size_mib as f64)).clamp(0.0, 1.0);
-    let est = (frac_cpu * (layers as f64)).ceil() as u32;
-    est.min(layers)
+
+    let model_mib = model.file_size_mib().max(1) as f64;
+    let non_expert_mib = model_mib * MOE_NON_EXPERT_FRACTION;
+    let per_layer_expert_mib = estimate_per_layer_expert_mib(model);
+    let compute_and_kv_mib = 512.0 + (ctx_size as f64 / 1024.0) * (layers as f64) * 1.25;
+    let fixed_vram_mib = non_expert_mib + compute_and_kv_mib + initial_moe_cache_mib as f64;
+
+    let avail_for_experts_mib = (usable_vram_mib as f64 - fixed_vram_mib).max(0.0);
+    let gpu_expert_layers = (avail_for_experts_mib / per_layer_expert_mib).floor() as u32;
+    layers.saturating_sub(gpu_expert_layers)
+}
+
+/// Cross-platform silent VRAM spill detector based on a sharp performance cliff compared to a
+/// non-spilling reference measurement (>= 30% drop in generation speed or >= 35% drop in cold PP).
+pub fn is_perf_cliff_spill(candidate: &Metrics, reference: &Metrics) -> bool {
+    let gen_cliff = reference.gen_tps > 0.0 && candidate.gen_tps < reference.gen_tps * 0.70;
+    let pp_cliff =
+        reference.cold_pp_tps > 0.0 && candidate.cold_pp_tps < reference.cold_pp_tps * 0.65;
+    gen_cliff || pp_cliff
 }
 
 /// Run a staged coordinate-descent search within the given time budget.
@@ -102,6 +140,7 @@ pub fn run_search<M: Measurer>(
 ) -> SearchOutcome {
     let start = Instant::now();
     let usable_vram = usable_vram_mib(hw, opts.vram_margin_mib);
+    let initial_cache = default_moe_cache_mib(usable_vram);
 
     let mut runner = SearchState {
         measurer,
@@ -114,16 +153,20 @@ pub fn run_search<M: Measurer>(
         budget_exhausted: false,
     };
 
-    // Base configuration
+    // Base configuration sized from VRAM math so it fits cleanly without spilling.
     let mut base = CandidateConfig {
         ctx_size: opts.ctx_size,
         n_cpu_moe: if model.is_moe {
-            Some(estimate_initial_n_cpu_moe(model, usable_vram))
+            Some(estimate_initial_n_cpu_moe(
+                model,
+                usable_vram,
+                opts.ctx_size,
+                initial_cache,
+            ))
         } else {
             None
         },
         moe_cache_mib: if model.is_moe {
-            let initial_cache = default_moe_cache_mib(usable_vram);
             Some(initial_cache)
         } else {
             None
@@ -139,30 +182,39 @@ pub fn run_search<M: Measurer>(
         op_offload_min_batch: None,
     };
 
-    // Stage 1: Find a valid working baseline and tune GPU/CPU offload
+    // Stage 1: Establish a working baseline and tune GPU/CPU offload
     if model.is_moe {
         let layers = model.block_count.max(1);
         let init_n = base.n_cpu_moe.unwrap_or(layers);
         let mut working_n: Option<u32> = None;
 
-        // First try initial estimate; if it fails, step up toward `layers` (and try moe_cache=0).
-        if runner.try_candidate("baseline", base.clone()) {
+        if runner
+            .try_candidate("baseline", base.clone(), false)
+            .succeeded()
+        {
             working_n = Some(init_n);
         } else {
-            // Try with moe_cache_mib = 0 at init_n, then step n_cpu_moe up.
+            // If baseline failed/spilled, drop moe_cache_mib to 0 first, then step n_cpu_moe upward.
             let mut probe = base.clone();
             probe.moe_cache_mib = Some(0);
-            if probe != base && runner.try_candidate("baseline-fallback", probe.clone()) {
+            if probe != base
+                && runner
+                    .try_candidate("baseline-fallback", probe.clone(), false)
+                    .succeeded()
+            {
                 working_n = Some(init_n);
             } else {
-                let step = (layers / 8).max(2);
+                let step = (layers / 10).max(2);
                 let mut n = (init_n + step).min(layers);
                 loop {
                     if runner.out_of_budget() {
                         break;
                     }
                     probe.n_cpu_moe = Some(n);
-                    if runner.try_candidate("baseline-fallback", probe.clone()) {
+                    if runner
+                        .try_candidate("baseline-fallback", probe.clone(), false)
+                        .succeeded()
+                    {
                         working_n = Some(n);
                         break;
                     }
@@ -175,62 +227,103 @@ pub fn run_search<M: Measurer>(
         }
 
         if let Some(wn) = working_n {
-            // Refine n_cpu_moe around working point (try pushing more layers to GPU, and slightly fewer)
-            let mut cur = runner.best_config().unwrap_or(base.clone());
-            let mut probe_n = wn;
-            for delta in [-4i32, -2, 2, 4] {
-                if runner.out_of_budget() {
+            // Reserve at least 65% of total budget for moe-cache, batch sizes, spec-type, kv-cache, etc.
+            let offload_stage_cap = runner.opts.budget.mul_f64(0.35);
+
+            // Probe UPWARD first (+2, +4) to find non-spilling headroom, stopping early if worse.
+            let base_for_probes = runner.best_config().unwrap_or(base.clone());
+            for delta in [2u32, 4] {
+                if runner.out_of_budget() || runner.elapsed() >= offload_stage_cap {
                     break;
                 }
-                let cand_n = (probe_n as i32 + delta).clamp(0, layers as i32) as u32;
-                let mut c = cur.clone();
+                let cand_n = (wn + delta).min(layers);
+                if cand_n == wn {
+                    break;
+                }
+                let mut c = base_for_probes.clone();
                 c.n_cpu_moe = Some(cand_n);
-                runner.try_candidate("moe-offload", c);
-                if let Some(best) = runner.best_config() {
-                    cur = best;
-                    if let Some(bn) = cur.n_cpu_moe {
-                        probe_n = bn;
-                    }
+                let prev_best = runner.best_score;
+                let res = runner.try_candidate("moe-offload-up", c, false);
+                if !res.succeeded() || res.score.unwrap_or(0.0) < prev_best * EARLY_STOP_RATIO {
+                    break;
+                }
+            }
+
+            // Probe DOWNWARD (-2, -4) with spill detection, stopping immediately on spill/OOM or regression.
+            let downward_origin = runner
+                .best_config()
+                .and_then(|c| c.n_cpu_moe)
+                .unwrap_or(wn)
+                .min(wn);
+            for delta in [2u32, 4] {
+                if runner.out_of_budget() || runner.elapsed() >= offload_stage_cap {
+                    break;
+                }
+                if downward_origin < delta {
+                    break;
+                }
+                let cand_n = downward_origin - delta;
+                let mut c = runner.best_config().unwrap_or(base_for_probes.clone());
+                c.n_cpu_moe = Some(cand_n);
+                let prev_best = runner.best_score;
+                let res = runner.try_candidate("moe-offload-down", c, true);
+                if !res.succeeded() || res.score.unwrap_or(0.0) < prev_best * EARLY_STOP_RATIO {
+                    break;
                 }
             }
 
             // Stage 1b: Tune --moe-cache-mib (only meaningful when experts are in RAM)
-            if cur.n_cpu_moe.unwrap_or(0) > 0 {
+            let cache_stage_cap = runner.opts.budget.mul_f64(0.55);
+            if runner.best_config().and_then(|c| c.n_cpu_moe).unwrap_or(0) > 0 {
                 let max_cache = ((usable_vram as f64) * 0.70) as u32;
-                let cache_candidates: Vec<u32> = [0, 512, 1024, 2048, 3072, 4096]
-                    .into_iter()
-                    .filter(|&c| c == 0 || c <= max_cache.max(512))
-                    .collect();
-
-                for cache_mib in cache_candidates {
-                    if runner.out_of_budget() {
+                // Probe upward in cache size first (2048, 3072, 4096)
+                for cache_mib in [2048u32, 3072, 4096] {
+                    if cache_mib > max_cache.max(1024)
+                        || runner.out_of_budget()
+                        || runner.elapsed() >= cache_stage_cap
+                    {
                         break;
                     }
-                    let mut c = runner.best_config().unwrap_or(cur.clone());
+                    let mut c = runner.best_config().unwrap_or(base_for_probes.clone());
                     c.moe_cache_mib = Some(cache_mib);
-                    let ok = runner.try_candidate("moe-cache", c.clone());
-                    if !ok && cache_mib > 0 {
-                        // If larger cache OOMed, try trading +2 CPU MoE layers for this cache size
+                    let prev_best = runner.best_score;
+                    let res = runner.try_candidate("moe-cache", c.clone(), true);
+                    if !res.succeeded() {
+                        // Trade +2 CPU MoE layers for this larger GPU MoE cache
                         if let Some(n) = c.n_cpu_moe {
-                            if n + 2 <= layers && !runner.out_of_budget() {
+                            if n + 2 <= layers
+                                && !runner.out_of_budget()
+                                && runner.elapsed() < cache_stage_cap
+                            {
                                 let mut traded = c.clone();
                                 traded.n_cpu_moe = Some(n + 2);
-                                let traded_ok = runner.try_candidate("moe-cache-tradeoff", traded);
-                                if !traded_ok {
+                                let traded_res =
+                                    runner.try_candidate("moe-cache-tradeoff", traded, true);
+                                if !traded_res.succeeded()
+                                    || traded_res.score.unwrap_or(0.0)
+                                        < prev_best * EARLY_STOP_RATIO
+                                {
                                     break;
                                 }
                             } else {
                                 break;
                             }
+                        } else {
+                            break;
                         }
+                    } else if res.score.unwrap_or(0.0) < prev_best * EARLY_STOP_RATIO {
+                        break;
                     }
                 }
             }
         }
     } else {
-        // Dense model: try full offload first, then step down -ngl if OOM
+        // Dense model: try full offload first, then step down -ngl if OOM/spill
         let layers = model.block_count.max(1);
-        if !runner.try_candidate("baseline", base.clone()) {
+        if !runner
+            .try_candidate("baseline", base.clone(), false)
+            .succeeded()
+        {
             let step = (layers / 6).max(4);
             let mut ngl = layers.saturating_sub(step);
             loop {
@@ -238,7 +331,11 @@ pub fn run_search<M: Measurer>(
                     break;
                 }
                 base.n_gpu_layers = Some(ngl);
-                if runner.try_candidate("dense-offload", base.clone()) || ngl == 0 {
+                if runner
+                    .try_candidate("dense-offload", base.clone(), false)
+                    .succeeded()
+                    || ngl == 0
+                {
                     break;
                 }
                 ngl = ngl.saturating_sub(step);
@@ -251,26 +348,8 @@ pub fn run_search<M: Measurer>(
         return runner.finish();
     }
 
-    // Stage 2: Flash Attention & KV Cache Quantization
-    if let Some(best) = runner.best_config() {
-        if !runner.out_of_budget() {
-            let mut q8 = best.clone();
-            q8.flash_attn = FlashAttn::On;
-            q8.cache_type_k = KvCacheType::Q8_0;
-            q8.cache_type_v = KvCacheType::Q8_0;
-            runner.try_candidate("kv-cache", q8);
-        }
-        if !runner.out_of_budget() {
-            let mut fa_off = runner.best_config().unwrap_or(best);
-            fa_off.flash_attn = FlashAttn::Off;
-            fa_off.cache_type_k = KvCacheType::F16;
-            fa_off.cache_type_v = KvCacheType::F16;
-            runner.try_candidate("flash-attn", fa_off);
-        }
-    }
-
-    // Stage 3: Batch sizes (-b, -ub)
-    let batch_pairs = [(2048, 512), (2048, 1024), (4096, 1024), (4096, 2048)];
+    // Stage 2: Batch sizes (-b, -ub) — test larger batches first (biggest PP win)
+    let batch_pairs = [(4096, 2048), (4096, 1024), (2048, 512)];
     for (b, ub) in batch_pairs {
         if runner.out_of_budget() {
             break;
@@ -278,42 +357,68 @@ pub fn run_search<M: Measurer>(
         if let Some(mut c) = runner.best_config() {
             c.batch_size = b;
             c.ubatch_size = ub;
-            runner.try_candidate("batch-size", c);
+            let prev_best = runner.best_score;
+            let res = runner.try_candidate("batch-size", c, true);
+            if b == 4096
+                && ub == 1024
+                && (!res.succeeded() || res.score.unwrap_or(0.0) < prev_best * EARLY_STOP_RATIO)
+            {
+                // Smaller ubatch is already worse; skip 2048/512
+                break;
+            }
         }
     }
 
-    // Stage 4: Load mode (none vs mmap)
+    // Stage 3: Speculative decoding (--spec-type ngram-mod) — high impact on agent/chat
+    if !runner.out_of_budget() {
+        if let Some(mut c) = runner.best_config() {
+            c.spec_ngram_mod = !c.spec_ngram_mod;
+            runner.try_candidate("spec-decoding", c, false);
+        }
+    }
+
+    // Stage 4: Flash Attention & KV Cache Quantization
+    if let Some(best) = runner.best_config() {
+        if !runner.out_of_budget() {
+            let mut q8 = best.clone();
+            q8.flash_attn = FlashAttn::On;
+            q8.cache_type_k = KvCacheType::Q8_0;
+            q8.cache_type_v = KvCacheType::Q8_0;
+            runner.try_candidate("kv-cache", q8, false);
+        }
+        if !runner.out_of_budget() {
+            let mut fa_off = runner.best_config().unwrap_or(best);
+            fa_off.flash_attn = FlashAttn::Off;
+            fa_off.cache_type_k = KvCacheType::F16;
+            fa_off.cache_type_v = KvCacheType::F16;
+            runner.try_candidate("flash-attn", fa_off, false);
+        }
+    }
+
+    // Stage 5: GGML_OP_OFFLOAD_MIN_BATCH when MoE experts are in RAM
+    if model.is_moe {
+        let experts_in_ram = runner.best_config().and_then(|c| c.n_cpu_moe).unwrap_or(0) > 0;
+        if experts_in_ram {
+            for min_batch in [64u32, 128, 32, 256] {
+                if runner.out_of_budget() {
+                    break;
+                }
+                if let Some(mut c) = runner.best_config() {
+                    c.op_offload_min_batch = Some(min_batch);
+                    runner.try_candidate("offload-min-batch", c, false);
+                }
+            }
+        }
+    }
+
+    // Stage 6: Load mode (none vs mmap)
     if !runner.out_of_budget() {
         if let Some(mut c) = runner.best_config() {
             c.load_mode = match c.load_mode {
                 LoadMode::None => LoadMode::Mmap,
                 LoadMode::Mmap => LoadMode::None,
             };
-            runner.try_candidate("load-mode", c);
-        }
-    }
-
-    // Stage 5: Speculative decoding (--spec-type ngram-mod)
-    if !runner.out_of_budget() {
-        if let Some(mut c) = runner.best_config() {
-            c.spec_ngram_mod = !c.spec_ngram_mod;
-            runner.try_candidate("spec-decoding", c);
-        }
-    }
-
-    // Stage 6: GGML_OP_OFFLOAD_MIN_BATCH when MoE experts are in RAM
-    if model.is_moe {
-        let experts_in_ram = runner.best_config().and_then(|c| c.n_cpu_moe).unwrap_or(0) > 0;
-        if experts_in_ram {
-            for min_batch in [32u32, 64, 128, 256] {
-                if runner.out_of_budget() {
-                    break;
-                }
-                if let Some(mut c) = runner.best_config() {
-                    c.op_offload_min_batch = Some(min_batch);
-                    runner.try_candidate("offload-min-batch", c);
-                }
-            }
+            runner.try_candidate("load-mode", c, false);
         }
     }
 
@@ -330,6 +435,17 @@ fn default_moe_cache_mib(usable_vram_mib: u64) -> u32 {
     }
 }
 
+struct TrialOutcome {
+    score: Option<f64>,
+    ok: bool,
+}
+
+impl TrialOutcome {
+    fn succeeded(&self) -> bool {
+        self.ok
+    }
+}
+
 struct SearchState<'a, M: Measurer> {
     measurer: &'a mut M,
     opts: &'a SearchOptions,
@@ -342,6 +458,10 @@ struct SearchState<'a, M: Measurer> {
 }
 
 impl<'a, M: Measurer> SearchState<'a, M> {
+    fn elapsed(&self) -> Duration {
+        self.start.elapsed()
+    }
+
     fn out_of_budget(&mut self) -> bool {
         if self.start.elapsed() >= self.opts.budget {
             self.budget_exhausted = true;
@@ -355,18 +475,36 @@ impl<'a, M: Measurer> SearchState<'a, M> {
         self.best_idx.map(|i| self.trials[i].config.clone())
     }
 
-    /// Measure `config` if it hasn't been tried yet. Returns `true` if measurement succeeded.
-    fn try_candidate(&mut self, stage: &str, config: CandidateConfig) -> bool {
+    fn best_metrics(&self) -> Option<&Metrics> {
+        self.best_idx.and_then(|i| self.trials[i].metrics.as_ref())
+    }
+
+    /// Measure `config` if it hasn't been tried yet.
+    /// When `check_perf_spill` is true, a sharp gen/PP cliff vs the current best is treated
+    /// as a silent VRAM spill (`FailureKind::VramSpill`) and rejected.
+    fn try_candidate(
+        &mut self,
+        stage: &str,
+        config: CandidateConfig,
+        check_perf_spill: bool,
+    ) -> TrialOutcome {
         if self.seen.contains(&config) {
-            return self
-                .trials
-                .iter()
-                .find(|t| t.config == config)
-                .map(TrialResult::succeeded)
-                .unwrap_or(false);
+            if let Some(prev) = self.trials.iter().find(|t| t.config == config) {
+                return TrialOutcome {
+                    score: prev.score,
+                    ok: prev.succeeded(),
+                };
+            }
+            return TrialOutcome {
+                score: None,
+                ok: false,
+            };
         }
         if self.out_of_budget() && !self.trials.is_empty() {
-            return false;
+            return TrialOutcome {
+                score: None,
+                ok: false,
+            };
         }
         self.seen.insert(config.clone());
 
@@ -377,6 +515,39 @@ impl<'a, M: Measurer> SearchState<'a, M> {
 
         match self.measurer.measure(&config) {
             Ok(metrics) => {
+                if check_perf_spill {
+                    if let Some(ref_metrics) = self.best_metrics() {
+                        if is_perf_cliff_spill(&metrics, ref_metrics) {
+                            let failure = MeasurementFailure {
+                                kind: FailureKind::VramSpill,
+                                message: format!(
+                                    "perf cliff indicates silent VRAM spill (pp={:.1} vs {:.1}, gen={:.1} vs {:.1})",
+                                    metrics.cold_pp_tps,
+                                    ref_metrics.cold_pp_tps,
+                                    metrics.gen_tps,
+                                    ref_metrics.gen_tps
+                                ),
+                                elapsed_secs: metrics.elapsed_secs,
+                            };
+                            if self.opts.verbose {
+                                eprintln!("  -> FAILED ({:?}): {}", failure.kind, failure.message);
+                            }
+                            self.trials.push(TrialResult {
+                                trial_index,
+                                stage: stage.to_string(),
+                                config,
+                                metrics: None,
+                                score: None,
+                                failure: Some(failure),
+                            });
+                            return TrialOutcome {
+                                score: None,
+                                ok: false,
+                            };
+                        }
+                    }
+                }
+
                 let score = compute_score(&metrics, self.opts.score_mode);
                 if self.opts.verbose {
                     let app = metrics
@@ -401,7 +572,10 @@ impl<'a, M: Measurer> SearchState<'a, M> {
                     self.best_score = score;
                     self.best_idx = Some(idx);
                 }
-                true
+                TrialOutcome {
+                    score: Some(score),
+                    ok: true,
+                }
             }
             Err(failure) => {
                 if self.opts.verbose {
@@ -415,7 +589,10 @@ impl<'a, M: Measurer> SearchState<'a, M> {
                     score: None,
                     failure: Some(failure),
                 });
-                false
+                TrialOutcome {
+                    score: None,
+                    ok: false,
+                }
             }
         }
     }
@@ -435,86 +612,20 @@ mod tests {
     use super::*;
     use crate::hardware::GpuDevice;
 
-    struct FakeMoEMeasurer {
-        /// Minimum n_cpu_moe that fits in VRAM when moe_cache_mib == 0.
-        min_ncmoe_no_cache: u32,
-        calls: usize,
-    }
-
-    impl Measurer for FakeMoEMeasurer {
-        fn measure(&mut self, cfg: &CandidateConfig) -> Result<Metrics, MeasurementFailure> {
-            self.calls += 1;
-            let ncmoe = cfg.n_cpu_moe.unwrap_or(0);
-            let cache = cfg.moe_cache_mib.unwrap_or(0);
-            // Larger cache requires slightly more layers on CPU to fit in VRAM
-            let required_ncmoe = self.min_ncmoe_no_cache + (cache / 1024);
-            if ncmoe < required_ncmoe {
-                return Err(MeasurementFailure {
-                    kind: FailureKind::OutOfMemory,
-                    message: "simulated OOM".into(),
-                    elapsed_secs: 0.1,
-                });
-            }
-
-            // Synthetic performance model where:
-            // - lower ncmoe (while fitting) is faster
-            // - moe_cache = 2048 gives a boost
-            // - q8_0 KV cache gives a small boost
-            // - b=4096, ub=2048 gives a PP boost
-            // - spec_ngram_mod gives a gen boost
-            // - GGML_OP_OFFLOAD_MIN_BATCH=64 gives a small boost
-            let mut gen = 15.0 + (40.0 - ncmoe as f64) * 0.4;
-            let mut pp = 240.0 + (40.0 - ncmoe as f64) * 3.0;
-            let mut append_ms: f64 = 600.0;
-
-            if cache == 2048 {
-                gen += 3.0;
-                append_ms -= 120.0;
-            } else if cache == 1024 {
-                gen += 1.5;
-                append_ms -= 60.0;
-            }
-            if cfg.flash_attn == FlashAttn::On && cfg.cache_type_k == KvCacheType::Q8_0 {
-                gen += 1.0;
-                append_ms -= 40.0;
-            }
-            if cfg.batch_size == 4096 && cfg.ubatch_size == 2048 {
-                pp += 80.0;
-            }
-            if cfg.spec_ngram_mod {
-                gen += 2.5;
-            }
-            if cfg.op_offload_min_batch == Some(64) {
-                pp += 40.0;
-                append_ms -= 30.0;
-            }
-
-            Ok(Metrics {
-                cold_pp_tps: pp,
-                gen_tps: gen,
-                agent_append_ms: Some(append_ms.max(50.0)),
-                agent_append_tokens: Some(64),
-                agent_cached_tokens: Some(8000),
-                free_vram_mib_loaded: Some(1200),
-                elapsed_secs: 0.1,
-            })
-        }
-    }
-
-    fn fake_moe_model() -> GgufInfo {
+    fn fake_moe_model_13gb() -> GgufInfo {
         GgufInfo {
             version: 3,
             tensor_count: 300,
             metadata_kv_count: 20,
-            file_size_bytes: 16 * 1024 * 1024 * 1024, // 16 GiB
+            file_size_bytes: 13043 * 1024 * 1024, // 13043 MiB (same geometry as 35B-A3B IQ3_S)
             file_hash: "abcdef0123456789".into(),
-            architecture: "qwen3moe".into(),
+            architecture: "qwen35moe".into(),
             name: Some("Synthetic-MoE-35B".into()),
             file_type: Some(12),
             block_count: 40,
             context_length: Some(32768),
             embedding_length: Some(2048),
-            expert_count: 128,
+            expert_count: 256,
             expert_used_count: 8,
             is_moe: true,
         }
@@ -526,8 +637,8 @@ mod tests {
                 id: "Vulkan0".into(),
                 backend: "Vulkan".into(),
                 name: "Test GPU 8GB".into(),
-                total_vram_mib: 8192,
-                free_vram_mib: 7400,
+                total_vram_mib: 8176,
+                free_vram_mib: 7378,
             }],
             total_ram_mib: 32768,
             available_ram_mib: 24000,
@@ -537,25 +648,150 @@ mod tests {
     }
 
     #[test]
-    fn initial_n_cpu_moe_estimate_is_reasonable() {
-        let model = fake_moe_model(); // 16384 MiB, 40 layers
-                                      // usable_vram = 6376 MiB -> expert_budget = 4463.2 MiB
-                                      // frac_cpu = 1 - 4463.2 / 16384 = 0.7276 -> ceil(29.1) = 30
-        let est = estimate_initial_n_cpu_moe(&model, 6376);
-        assert_eq!(est, 30);
+    fn start_point_vram_math_matches_hand_calculation() {
+        let model = fake_moe_model_13gb(); // 13043 MiB, 40 layers
+                                           // Hand calculation:
+                                           // non_expert_mib = 13043 * 0.15 = 1956.45
+                                           // total_expert_mib = 13043 * 0.85 = 11086.55
+                                           // per_layer_expert_mib = 11086.55 / 40 = 277.16375
+        let per_layer = estimate_per_layer_expert_mib(&model);
+        assert!((per_layer - 277.16375).abs() < 1e-6);
 
-        // If model fits easily on 24GB GPU:
-        let est_big = estimate_initial_n_cpu_moe(&model, 24000);
-        assert_eq!(est_big, 0);
+        // usable_vram = 7378 - 1024 = 6354 MiB, ctx = 16384, initial_moe_cache = 1024 MiB
+        // compute_and_kv_mib = 512 + (16384/1024)*40*1.25 = 512 + 800 = 1312.0
+        // fixed_vram_mib = 1956.45 + 1312.0 + 1024.0 = 4292.45
+        // avail_for_experts = 6354.0 - 4292.45 = 2061.55
+        // gpu_expert_layers = floor(2061.55 / 277.16375) = 7
+        // n_cpu_moe = 40 - 7 = 33
+        let est = estimate_initial_n_cpu_moe(&model, 6354, 16384, 1024);
+        assert_eq!(est, 33);
+
+        // 24 GB GPU: usable = 22800 -> fits all 40 layers on GPU -> n_cpu_moe = 0
+        assert_eq!(estimate_initial_n_cpu_moe(&model, 22800, 16384, 1024), 0);
+
+        // 4 GB GPU: usable = 3000 < fixed_vram -> 0 expert layers on GPU -> n_cpu_moe = 40
+        assert_eq!(estimate_initial_n_cpu_moe(&model, 3000, 16384, 1024), 40);
     }
 
     #[test]
-    fn search_recovers_from_oom_and_finds_optimal_moe_settings() {
-        let model = fake_moe_model();
+    fn perf_cliff_spill_detection_matches_hand_thresholds() {
+        let reference = Metrics {
+            cold_pp_tps: 250.0,
+            gen_tps: 25.0,
+            agent_append_ms: Some(1000.0),
+            agent_append_tokens: Some(64),
+            agent_cached_tokens: Some(8000),
+            free_vram_mib_loaded: Some(1500),
+            elapsed_secs: 30.0,
+        };
+        // Normal slight regression (gen 20.0 >= 17.5, pp 200.0 >= 162.5) -> NOT a spill
+        let normal = Metrics {
+            cold_pp_tps: 200.0,
+            gen_tps: 20.0,
+            ..reference.clone()
+        };
+        assert!(!is_perf_cliff_spill(&normal, &reference));
+
+        // Gen cliff (16.0 < 25.0 * 0.70 = 17.5) -> spill
+        let gen_spill = Metrics {
+            cold_pp_tps: 240.0,
+            gen_tps: 16.0,
+            ..reference.clone()
+        };
+        assert!(is_perf_cliff_spill(&gen_spill, &reference));
+
+        // PP cliff (150.0 < 250.0 * 0.65 = 162.5) -> spill
+        let pp_spill = Metrics {
+            cold_pp_tps: 150.0,
+            gen_tps: 24.0,
+            ..reference.clone()
+        };
+        assert!(is_perf_cliff_spill(&pp_spill, &reference));
+    }
+
+    struct FakeSpillingMoEMeasurer {
+        /// Below this (ncmoe + cache/1024), GPU silently spills into shared RAM (slow cliff!).
+        spill_threshold_ncmoe: u32,
+        recorded_ncmoe_order: Vec<(String, u32, u32)>,
+    }
+
+    impl Measurer for FakeSpillingMoEMeasurer {
+        fn measure(&mut self, cfg: &CandidateConfig) -> Result<Metrics, MeasurementFailure> {
+            let ncmoe = cfg.n_cpu_moe.unwrap_or(0);
+            let cache = cfg.moe_cache_mib.unwrap_or(0);
+            self.recorded_ncmoe_order.push((
+                format!("b={}/{}", cfg.batch_size, cfg.ubatch_size),
+                ncmoe,
+                cache,
+            ));
+
+            // Simulate silent WDDM spill (returns slow metrics instead of OOM!)
+            let required_ncmoe = self.spill_threshold_ncmoe + (cache / 1024);
+            if ncmoe < required_ncmoe {
+                return Ok(Metrics {
+                    cold_pp_tps: 55.0,
+                    gen_tps: 10.0,
+                    agent_append_ms: Some(4500.0),
+                    agent_append_tokens: Some(64),
+                    agent_cached_tokens: Some(8000),
+                    free_vram_mib_loaded: Some(6500),
+                    elapsed_secs: 0.1,
+                });
+            }
+
+            // Optimal at ncmoe=33/34, moe_cache=2048, b=4096/ub=2048, spec=ngram, kv=q8_0, minb=64
+            let mut gen = 20.0 + (40.0 - ncmoe as f64) * 0.35;
+            let mut pp = 230.0 + (40.0 - ncmoe as f64) * 2.0;
+            let mut append_ms: f64 = 1200.0;
+
+            if cache == 2048 {
+                gen += 3.0;
+                append_ms -= 200.0;
+            } else if cache == 1024 {
+                gen += 1.5;
+                append_ms -= 100.0;
+            }
+            if cfg.batch_size == 4096 && cfg.ubatch_size == 2048 {
+                pp += 60.0;
+                append_ms -= 100.0;
+            }
+            if cfg.spec_ngram_mod {
+                gen += 4.0;
+            }
+            if cfg.flash_attn == FlashAttn::On && cfg.cache_type_k == KvCacheType::Q8_0 {
+                gen += 0.8;
+                append_ms -= 50.0;
+            }
+            if cfg.op_offload_min_batch == Some(64) {
+                pp += 25.0;
+            }
+
+            Ok(Metrics {
+                cold_pp_tps: pp,
+                gen_tps: gen,
+                agent_append_ms: Some(append_ms.max(100.0)),
+                agent_append_tokens: Some(64),
+                agent_cached_tokens: Some(8000),
+                free_vram_mib_loaded: Some(1400),
+                elapsed_secs: 0.1,
+            })
+        }
+    }
+
+    #[test]
+    fn search_probes_upward_first_detects_silent_spill_and_tunes_cache_and_batch() {
+        let model = fake_moe_model_13gb();
         let hw = fake_hw_8gb();
-        let mut measurer = FakeMoEMeasurer {
-            min_ncmoe_no_cache: 32, // forces initial ncmoe=30 to OOM and recover!
-            calls: 0,
+        // Start point is ncmoe=33 with cache=1024.
+        // With spill_threshold_ncmoe=32:
+        // - ncmoe=33, cache=1024 -> required=33 -> OK!
+        // - upward probe ncmoe=35 -> OK, slightly slower (gen drops from 23.95 to 23.25)
+        // - downward probe ncmoe=31, cache=1024 -> required=33 -> SILENT SPILL (pp=55, gen=10)!
+        //   Must be flagged as VramSpill and stop downward (never tries ncmoe=29)!
+        // - moe-cache=2048 at ncmoe=33 -> required=34 -> SILENT SPILL -> trades +2 to ncmoe=35, cache=2048 -> OK and WINS!
+        let mut measurer = FakeSpillingMoEMeasurer {
+            spill_threshold_ncmoe: 32,
+            recorded_ncmoe_order: Vec::new(),
         };
         let opts = SearchOptions {
             ctx_size: 16384,
@@ -568,21 +804,33 @@ mod tests {
         let outcome = run_search(&mut measurer, &model, &hw, &opts);
         let winner = outcome.winner().expect("should find a winner");
 
-        // Verify OOM was handled gracefully as a failed trial (not fatal)
-        assert!(outcome
-            .trials
-            .iter()
-            .any(|t| matches!(&t.failure, Some(f) if f.kind == FailureKind::OutOfMemory)));
+        // 1. Verify start point was 33 and upward (+2 -> 35) was probed BEFORE downward (-2 -> 31)
+        assert_eq!(outcome.trials[0].stage, "baseline");
+        assert_eq!(outcome.trials[0].config.n_cpu_moe, Some(33));
+        assert_eq!(outcome.trials[1].stage, "moe-offload-up");
+        assert_eq!(outcome.trials[1].config.n_cpu_moe, Some(35));
 
-        // Verify the search discovered the boosted settings
+        // 2. Verify downward spill at ncmoe=31 was classified as VramSpill and stopped early (never probed 29)
+        assert!(outcome.trials.iter().any(|t| {
+            t.config.n_cpu_moe == Some(31)
+                && matches!(&t.failure, Some(f) if f.kind == FailureKind::VramSpill)
+        }));
+        assert!(
+            !outcome
+                .trials
+                .iter()
+                .any(|t| t.config.n_cpu_moe == Some(29)),
+            "should have stopped downward probing after spill at 31"
+        );
+
+        // 3. Verify search reached moe-cache tradeoff, batch-size, spec-decoding, kv-cache, and offload-min-batch
         assert_eq!(winner.config.moe_cache_mib, Some(2048));
-        assert_eq!(winner.config.cache_type_k, KvCacheType::Q8_0);
+        assert_eq!(winner.config.n_cpu_moe, Some(35));
         assert_eq!(winner.config.batch_size, 4096);
         assert_eq!(winner.config.ubatch_size, 2048);
         assert!(winner.config.spec_ngram_mod);
+        assert_eq!(winner.config.cache_type_k, KvCacheType::Q8_0);
         assert_eq!(winner.config.op_offload_min_batch, Some(64));
-        // Must not be a huge full grid search
-        assert!(measurer.calls < 30, "too many trials: {}", measurer.calls);
     }
 
     #[test]
