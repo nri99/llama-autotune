@@ -424,6 +424,8 @@ pub fn run_search<M: Measurer>(
         trials: Vec::new(),
         best_idx: None,
         best_score: -1.0,
+        best_screen_idx: None,
+        best_screen_score: -1.0,
         budget_exhausted: false,
         verification: None,
         stop_reason: None,
@@ -781,7 +783,9 @@ fn run_seeded_hill_climb<M: Measurer>(
             if runner.out_of_budget() || runner.elapsed() >= explore_cap {
                 break;
             }
-            let cur = runner.best_config().unwrap_or_else(|| seed_cfg.clone());
+            let cur = runner
+                .best_explore_config()
+                .unwrap_or_else(|| seed_cfg.clone());
             if cur.moe_cache_mib == Some(target_cache) {
                 continue;
             }
@@ -793,7 +797,9 @@ fn run_seeded_hill_climb<M: Measurer>(
             }
         }
         // Coarse n_cpu_moe downward in steps of 4 from current best (e.g. 46 -> 42 -> 38 -> 34)
-        let ncmoe_base = runner.best_config().unwrap_or_else(|| seed_cfg.clone());
+        let ncmoe_base = runner
+            .best_explore_config()
+            .unwrap_or_else(|| seed_cfg.clone());
         let ncmoe_start = ncmoe_base.n_cpu_moe.unwrap_or(seed_n);
         for step_idx in 1u32..=4 {
             if runner.out_of_budget() || runner.elapsed() >= explore_cap {
@@ -817,7 +823,9 @@ fn run_seeded_hill_climb<M: Measurer>(
             if runner.out_of_budget() || runner.elapsed() >= explore_cap {
                 break;
             }
-            let cur = runner.best_config().unwrap_or_else(|| seed_cfg.clone());
+            let cur = runner
+                .best_explore_config()
+                .unwrap_or_else(|| seed_cfg.clone());
             if cur.spec_type == st {
                 continue;
             }
@@ -881,7 +889,7 @@ fn run_seeded_hill_climb<M: Measurer>(
         // 2a-kv. Toggle KV cache quantization (q8_0 vs f16) before cache trade: freeing VRAM via
         //        q8_0 can unlock larger --moe-cache-mib within the safety margin.
         if !runner.out_of_budget() && runner.elapsed() < explore_cap {
-            if let Some(mut c) = runner.best_config() {
+            if let Some(mut c) = runner.best_explore_config() {
                 let target_kv = if c.cache_type_k == KvCacheType::F16 {
                     KvCacheType::Q8_0
                 } else {
@@ -902,7 +910,9 @@ fn run_seeded_hill_climb<M: Measurer>(
             if target_cache > max_cache.max(2048) {
                 continue;
             }
-            let cur = runner.best_config().unwrap_or_else(|| seed_cfg.clone());
+            let cur = runner
+                .best_explore_config()
+                .unwrap_or_else(|| seed_cfg.clone());
             let cur_cache = cur.moe_cache_mib.unwrap_or(0);
             let cur_n = cur.n_cpu_moe.unwrap_or(0);
             if target_cache == cur_cache {
@@ -945,7 +955,7 @@ fn run_seeded_hill_climb<M: Measurer>(
         if runner.out_of_budget() || runner.elapsed() >= explore_cap {
             break;
         }
-        if let Some(mut c) = runner.best_config() {
+        if let Some(mut c) = runner.best_explore_config() {
             if c.ubatch_size == ub {
                 continue;
             }
@@ -960,7 +970,7 @@ fn run_seeded_hill_climb<M: Measurer>(
         if runner.out_of_budget() || runner.elapsed() >= explore_cap {
             break;
         }
-        if let Some(mut c) = runner.best_config() {
+        if let Some(mut c) = runner.best_explore_config() {
             if c.spec_type == st {
                 continue;
             }
@@ -971,13 +981,17 @@ fn run_seeded_hill_climb<M: Measurer>(
 
     // 2f. GGML_OP_OFFLOAD_MIN_BATCH when experts are in RAM
     if model.is_moe {
-        let experts_in_ram = runner.best_config().and_then(|c| c.n_cpu_moe).unwrap_or(0) > 0;
+        let experts_in_ram = runner
+            .best_explore_config()
+            .and_then(|c| c.n_cpu_moe)
+            .unwrap_or(0)
+            > 0;
         if experts_in_ram {
             for min_batch in [64u32, 128, 32, 256] {
                 if runner.out_of_budget() || runner.elapsed() >= explore_cap {
                     break;
                 }
-                if let Some(mut c) = runner.best_config() {
+                if let Some(mut c) = runner.best_explore_config() {
                     if c.op_offload_min_batch == Some(min_batch) {
                         continue;
                     }
@@ -1205,6 +1219,8 @@ struct SearchState<'a, M: Measurer> {
     trials: Vec<TrialResult>,
     best_idx: Option<usize>,
     best_score: f64,
+    best_screen_idx: Option<usize>,
+    best_screen_score: f64,
     budget_exhausted: bool,
     verification: Option<FinalistVerification>,
     stop_reason: Option<String>,
@@ -1308,6 +1324,14 @@ impl<'a, M: Measurer> SearchState<'a, M> {
 
     fn best_config(&self) -> Option<CandidateConfig> {
         self.best_idx.map(|i| self.trials[i].config.clone())
+    }
+
+    /// Best config for screen-mode exploration (compares screen-normalized scores apples-to-apples
+    /// so a faster screen trial without 8K append isn't shadowed by a full-measured seed).
+    fn best_explore_config(&self) -> Option<CandidateConfig> {
+        self.best_screen_idx
+            .or(self.best_idx)
+            .map(|i| self.trials[i].config.clone())
     }
 
     fn best_metrics(&self) -> Option<&Metrics> {
@@ -1448,7 +1472,15 @@ impl<'a, M: Measurer> SearchState<'a, M> {
                 }
                 if check_perf_spill {
                     if let Some(ref_metrics) = self.best_metrics() {
-                        if is_perf_cliff_spill(&metrics, ref_metrics) {
+                        let spill = if use_screen && metrics.agent_append_ms.is_none() {
+                            // Short 1K-prompt screens naturally have lower PP than 8K full runs;
+                            // only flag a gen-speed cliff during screening.
+                            ref_metrics.gen_tps > 0.0
+                                && metrics.gen_tps < ref_metrics.gen_tps * 0.70
+                        } else {
+                            is_perf_cliff_spill(&metrics, ref_metrics)
+                        };
+                        if spill {
                             let failure = MeasurementFailure {
                                 kind: FailureKind::VramSpill,
                                 message: format!(
@@ -1480,6 +1512,9 @@ impl<'a, M: Measurer> SearchState<'a, M> {
                 }
 
                 let score = compute_score(&metrics, self.opts.score_mode);
+                let mut screen_metrics = metrics.clone();
+                screen_metrics.agent_append_ms = None;
+                let screen_score = compute_score(&screen_metrics, self.opts.score_mode);
                 if self.opts.verbose {
                     let app = metrics
                         .agent_append_ms
@@ -1502,6 +1537,10 @@ impl<'a, M: Measurer> SearchState<'a, M> {
                 if score > self.best_score {
                     self.best_score = score;
                     self.best_idx = Some(idx);
+                }
+                if screen_score > self.best_screen_score {
+                    self.best_screen_score = screen_score;
+                    self.best_screen_idx = Some(idx);
                 }
                 TrialOutcome {
                     score: Some(score),
