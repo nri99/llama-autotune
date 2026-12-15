@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,11 +12,43 @@ use serde_json::json;
 
 use crate::config::CandidateConfig;
 use crate::hardware::{
-    detect_memory_pressure, expected_pinned_host_mib, query_gpu_memory_usage, query_llama_devices,
-    MemoryPressure,
+    check_mid_trial_memory_guard, detect_memory_pressure, expected_pinned_host_mib,
+    query_gpu_memory_usage, query_llama_devices, query_system_memory_snapshot, MemoryPressure,
+    HARD_MIN_FREE_RAM_MIB, MAX_COMMIT_CHARGE_PCT,
 };
 use crate::scoring::Metrics;
 use crate::search::{FailureKind, MeasurementFailure, Measurer};
+
+/// RAII guard that stops the mid-trial watchdog thread when dropped.
+struct WatchdogGuard {
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for WatchdogGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Kill ONLY the specific child PID that this runner spawned.
+fn kill_child_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
 
 /// RAII guard that guarantees the spawned `llama-server` process is killed when dropped.
 struct ServerGuard {
@@ -74,6 +107,29 @@ impl LlamaServerRunner {
         env_vars: &BTreeMap<String, String>,
         ctx_size: u32,
     ) -> Result<Metrics, MeasurementFailure> {
+        self.measure_flags_internal(flags, env_vars, ctx_size, false, 0.0)
+    }
+
+    /// Short screening measurement (1024-token prompt, 32 gen tokens, no 8K append) with early
+    /// abort if gen tok/s falls below `early_abort_min_gen_tps` (80% of current best).
+    pub fn measure_screen_flags(
+        &self,
+        flags: &[String],
+        env_vars: &BTreeMap<String, String>,
+        ctx_size: u32,
+        early_abort_min_gen_tps: f64,
+    ) -> Result<Metrics, MeasurementFailure> {
+        self.measure_flags_internal(flags, env_vars, ctx_size, true, early_abort_min_gen_tps)
+    }
+
+    fn measure_flags_internal(
+        &self,
+        flags: &[String],
+        env_vars: &BTreeMap<String, String>,
+        ctx_size: u32,
+        screen_mode: bool,
+        early_abort_min_gen_tps: f64,
+    ) -> Result<Metrics, MeasurementFailure> {
         let started = Instant::now();
         let before_gpu_mem = query_gpu_memory_usage();
 
@@ -119,7 +175,78 @@ impl LlamaServerRunner {
             });
         }
 
+        let child_pid = child.id();
         let mut guard = ServerGuard::new(child);
+
+        // Spawn live mid-trial safety watchdog: aborts immediately if free RAM < 3 GiB,
+        // commit charge > 90%, or the trial hangs >5 min past expected duration.
+        let watchdog_stop = Arc::new(AtomicBool::new(false));
+        let watchdog_abort: Arc<Mutex<Option<MeasurementFailure>>> = Arc::new(Mutex::new(None));
+        let hang_limit = if screen_mode {
+            Duration::from_secs(360)
+        } else {
+            (self.opts.startup_timeout + self.opts.request_timeout + Duration::from_secs(300))
+                .min(Duration::from_secs(900))
+        };
+        {
+            let stop_flag = Arc::clone(&watchdog_stop);
+            let abort_slot = Arc::clone(&watchdog_abort);
+            thread::spawn(move || {
+                while !stop_flag.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_secs(2));
+                    if stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Some(snap) = query_system_memory_snapshot() {
+                        if let Some(reason) = check_mid_trial_memory_guard(
+                            snap,
+                            HARD_MIN_FREE_RAM_MIB,
+                            MAX_COMMIT_CHARGE_PCT,
+                        ) {
+                            if let Ok(mut slot) = abort_slot.lock() {
+                                if slot.is_none() {
+                                    *slot = Some(MeasurementFailure {
+                                        kind: FailureKind::InsufficientRam,
+                                        message: reason,
+                                        elapsed_secs: started.elapsed().as_secs_f64(),
+                                    });
+                                }
+                            }
+                            kill_child_pid(child_pid);
+                            break;
+                        }
+                    }
+                    if started.elapsed() >= hang_limit {
+                        if let Ok(mut slot) = abort_slot.lock() {
+                            if slot.is_none() {
+                                *slot = Some(MeasurementFailure {
+                                    kind: FailureKind::Timeout,
+                                    message: format!(
+                                        "mid-trial hang watchdog aborted trial after {}s",
+                                        started.elapsed().as_secs()
+                                    ),
+                                    elapsed_secs: started.elapsed().as_secs_f64(),
+                                });
+                            }
+                        }
+                        kill_child_pid(child_pid);
+                        break;
+                    }
+                }
+            });
+        }
+        let _watchdog_guard = WatchdogGuard {
+            stop: watchdog_stop,
+        };
+
+        let check_watchdog = || -> Result<(), MeasurementFailure> {
+            if let Ok(guard_abort) = watchdog_abort.lock() {
+                if let Some(fail) = guard_abort.clone() {
+                    return Err(fail);
+                }
+            }
+            Ok(())
+        };
 
         // 1. Wait for /health to become ready
         let base_url = format!("http://127.0.0.1:{}", self.opts.port);
@@ -131,6 +258,7 @@ impl LlamaServerRunner {
 
         let health_deadline = Instant::now() + self.opts.startup_timeout;
         loop {
+            check_watchdog()?;
             if crate::sweep::is_cancelled() {
                 return Err(MeasurementFailure {
                     kind: FailureKind::Cancelled,
@@ -214,15 +342,23 @@ impl LlamaServerRunner {
         }
 
         // 3. Build deterministic prompts sized to fit ctx_size safely
-        let target_cached_tokens = self
-            .opts
-            .agent_context_tokens
-            .min(ctx_size.saturating_mul(3) / 4)
-            .max(512);
+        let target_cached_tokens = if screen_mode {
+            1024u32.min(ctx_size.saturating_mul(3) / 4).max(256)
+        } else {
+            self.opts
+                .agent_context_tokens
+                .min(ctx_size.saturating_mul(3) / 4)
+                .max(512)
+        };
+        let req_gen_tokens = if screen_mode {
+            self.opts.gen_tokens.clamp(16, 32)
+        } else {
+            self.opts.gen_tokens
+        };
         let cold_prompt = build_deterministic_prompt(target_cached_tokens);
         let followup_prompt = build_agent_followup_prompt();
 
-        // Request 1: Cold ~8K prompt + generation
+        // Request 1: Cold prompt + generation
         let chat_url = format!("{base_url}/v1/chat/completions");
         let req1_body = json!({
             "model": "autotune",
@@ -230,13 +366,21 @@ impl LlamaServerRunner {
                 {"role": "system", "content": "You are a concise software engineering assistant."},
                 {"role": "user", "content": cold_prompt}
             ],
-            "max_tokens": self.opts.gen_tokens,
+            "max_tokens": req_gen_tokens,
             "temperature": 0.0,
             "seed": 42,
             "cache_prompt": true
         });
 
-        let resp1: ChatResponse = send_chat(&agent, &chat_url, req1_body, &stderr_lines, started)?;
+        let resp1: ChatResponse =
+            match send_chat(&agent, &chat_url, req1_body, &stderr_lines, started) {
+                Ok(r) => r,
+                Err(e) => {
+                    check_watchdog()?;
+                    return Err(e);
+                }
+            };
+        check_watchdog()?;
 
         // Check for lazy compute/KV-buffer VRAM spill after the first ~8K prefill
         if let (Some(before), Some(after_req1)) = (before_gpu_mem, query_gpu_memory_usage()) {
@@ -271,6 +415,27 @@ impl LlamaServerRunner {
                 0.0
             }
         });
+
+        if screen_mode {
+            if early_abort_min_gen_tps > 0.0 && gen1_tps < early_abort_min_gen_tps {
+                return Err(MeasurementFailure {
+                    kind: FailureKind::EarlyAbort,
+                    message: format!(
+                        "early abort: screen gen {gen1_tps:.1} tok/s < 80% threshold ({early_abort_min_gen_tps:.1} tok/s)"
+                    ),
+                    elapsed_secs: started.elapsed().as_secs_f64(),
+                });
+            }
+            return Ok(Metrics {
+                cold_pp_tps,
+                gen_tps: gen1_tps,
+                agent_append_ms: None,
+                agent_append_tokens: None,
+                agent_cached_tokens: None,
+                free_vram_mib_loaded,
+                elapsed_secs: started.elapsed().as_secs_f64(),
+            });
+        }
 
         let assistant_reply = resp1
             .choices
@@ -339,6 +504,16 @@ impl Measurer for LlamaServerRunner {
         let flags = config.to_server_flags();
         let env = config.env_vars();
         self.measure_flags(&flags, &env, config.ctx_size)
+    }
+
+    fn measure_screen(
+        &mut self,
+        config: &CandidateConfig,
+        best_gen_tps: f64,
+    ) -> Result<Metrics, MeasurementFailure> {
+        let flags = config.to_server_flags();
+        let env = config.env_vars();
+        self.measure_screen_flags(&flags, &env, config.ctx_size, best_gen_tps * 0.80)
     }
 }
 

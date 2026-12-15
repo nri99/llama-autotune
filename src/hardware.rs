@@ -137,11 +137,45 @@ pub fn parse_typeperf_gpu_memory(csv: &str) -> Option<GpuMemoryUsage> {
         })
 }
 
-/// Query currently available physical system RAM in MiB.
-/// - Windows: `GlobalMemoryStatusEx` (`ullAvailPhys`).
-/// - Linux: `/proc/meminfo` (`MemAvailable`).
-/// - Fallback: `sysinfo::System::available_memory()`.
-pub fn query_available_ram_mib() -> Option<u64> {
+/// Live OS memory snapshot used by the mid-trial safety watchdog.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SystemMemorySnapshot {
+    pub available_ram_mib: u64,
+    /// Commit charge percentage (0..=100), from Windows `ullTotalPageFile`/`ullAvailPageFile`
+    /// or Linux `/proc/meminfo` `Committed_AS`/`CommitLimit`.
+    pub commit_charge_pct: f64,
+}
+
+/// Hard mid-trial abort floor for available physical RAM (3 GiB = 3072 MiB).
+pub const HARD_MIN_FREE_RAM_MIB: u64 = 3072;
+
+/// Hard mid-trial abort ceiling for OS commit charge (90%).
+pub const MAX_COMMIT_CHARGE_PCT: f64 = 90.0;
+
+/// Check whether live system memory has breached hard mid-trial safety limits
+/// (free RAM < 3 GiB or commit charge > 90%). Returns `Some(reason)` if the trial must abort now.
+pub fn check_mid_trial_memory_guard(
+    snap: SystemMemorySnapshot,
+    hard_min_free_ram_mib: u64,
+    max_commit_pct: f64,
+) -> Option<String> {
+    if snap.available_ram_mib < hard_min_free_ram_mib {
+        return Some(format!(
+            "mid-trial abort: free RAM dropped to {} MiB (< {} MiB hard limit)",
+            snap.available_ram_mib, hard_min_free_ram_mib
+        ));
+    }
+    if snap.commit_charge_pct > max_commit_pct {
+        return Some(format!(
+            "mid-trial abort: commit charge reached {:.1}% (> {:.0}% hard limit)",
+            snap.commit_charge_pct, max_commit_pct
+        ));
+    }
+    None
+}
+
+/// Query live available physical RAM (MiB) and OS commit charge (%).
+pub fn query_system_memory_snapshot() -> Option<SystemMemorySnapshot> {
     #[cfg(windows)]
     {
         #[repr(C)]
@@ -173,20 +207,74 @@ pub fn query_available_ram_mib() -> Option<u64> {
         };
         let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
         if ok != 0 {
-            return Some(status.ull_avail_phys / (1024 * 1024));
+            let avail_mib = status.ull_avail_phys / (1024 * 1024);
+            let commit_pct = if status.ull_total_page_file > 0 {
+                let committed = status
+                    .ull_total_page_file
+                    .saturating_sub(status.ull_avail_page_file);
+                (committed as f64 / status.ull_total_page_file as f64) * 100.0
+            } else {
+                0.0
+            };
+            return Some(SystemMemorySnapshot {
+                available_ram_mib: avail_mib,
+                commit_charge_pct: commit_pct,
+            });
         }
     }
     #[cfg(target_os = "linux")]
     {
         if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
-            if let Some(mib) = parse_proc_meminfo_available_mib(&text) {
-                return Some(mib);
+            if let Some(avail_mib) = parse_proc_meminfo_available_mib(&text) {
+                let commit_pct = parse_proc_meminfo_commit_pct(&text).unwrap_or(0.0);
+                return Some(SystemMemorySnapshot {
+                    available_ram_mib: avail_mib,
+                    commit_charge_pct: commit_pct,
+                });
             }
         }
     }
     let mut sys = System::new();
     sys.refresh_memory();
-    Some(sys.available_memory() / (1024 * 1024))
+    let avail_mib = sys.available_memory() / (1024 * 1024);
+    let total_commit = sys.total_memory().saturating_add(sys.total_swap());
+    let used_commit = sys.used_memory().saturating_add(sys.used_swap());
+    let commit_pct = if total_commit > 0 {
+        (used_commit as f64 / total_commit as f64) * 100.0
+    } else {
+        0.0
+    };
+    Some(SystemMemorySnapshot {
+        available_ram_mib: avail_mib,
+        commit_charge_pct: commit_pct,
+    })
+}
+
+/// Parse commit charge percentage (`Committed_AS / CommitLimit * 100`) from Linux `/proc/meminfo`.
+pub fn parse_proc_meminfo_commit_pct(meminfo: &str) -> Option<f64> {
+    let mut limit_kb: Option<u64> = None;
+    let mut committed_kb: Option<u64> = None;
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("CommitLimit:") {
+            limit_kb = rest.split_whitespace().next()?.parse().ok();
+        } else if let Some(rest) = line.strip_prefix("Committed_AS:") {
+            committed_kb = rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    let lim = limit_kb?;
+    let com = committed_kb?;
+    if lim == 0 {
+        return None;
+    }
+    Some((com as f64 / lim as f64) * 100.0)
+}
+
+/// Query currently available physical system RAM in MiB.
+/// - Windows: `GlobalMemoryStatusEx` (`ullAvailPhys`).
+/// - Linux: `/proc/meminfo` (`MemAvailable`).
+/// - Fallback: `sysinfo::System::available_memory()`.
+pub fn query_available_ram_mib() -> Option<u64> {
+    query_system_memory_snapshot().map(|s| s.available_ram_mib)
 }
 
 /// Parse `MemAvailable:` (in kB) from Linux `/proc/meminfo` into MiB.
@@ -865,5 +953,40 @@ Buffers:          512000 kB
                 dedicated_mib: 7600,
             })
         );
+    }
+
+    #[test]
+    fn mid_trial_memory_guard_aborts_below_3gb_or_above_90pct_commit() {
+        let safe = SystemMemorySnapshot {
+            available_ram_mib: 5000,
+            commit_charge_pct: 72.5,
+        };
+        assert!(
+            check_mid_trial_memory_guard(safe, HARD_MIN_FREE_RAM_MIB, MAX_COMMIT_CHARGE_PCT)
+                .is_none()
+        );
+
+        let low_ram = SystemMemorySnapshot {
+            available_ram_mib: 2900,
+            commit_charge_pct: 70.0,
+        };
+        let reason_ram =
+            check_mid_trial_memory_guard(low_ram, HARD_MIN_FREE_RAM_MIB, MAX_COMMIT_CHARGE_PCT)
+                .expect("should abort < 3072 MiB");
+        assert!(reason_ram.contains("2900 MiB"));
+
+        let high_commit = SystemMemorySnapshot {
+            available_ram_mib: 6000,
+            commit_charge_pct: 91.2,
+        };
+        let reason_commit =
+            check_mid_trial_memory_guard(high_commit, HARD_MIN_FREE_RAM_MIB, MAX_COMMIT_CHARGE_PCT)
+                .expect("should abort > 90% commit");
+        assert!(reason_commit.contains("91.2%"));
+
+        // Linux /proc/meminfo commit charge: 36000000 / 40000000 = 90.0%
+        let sample = "CommitLimit:    40000000 kB\nCommitted_AS:   36000000 kB\n";
+        let pct = parse_proc_meminfo_commit_pct(sample).expect("parse commit pct");
+        assert!((pct - 90.0).abs() < 1e-6);
     }
 }

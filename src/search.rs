@@ -19,6 +19,7 @@ pub enum FailureKind {
     VramMarginExceeded,
     VramSpill,
     InsufficientRam,
+    EarlyAbort,
     ProcessCrashed,
     Timeout,
     HttpError,
@@ -51,6 +52,16 @@ impl TrialResult {
 /// Abstraction over running a single candidate measurement so search can be unit-tested without a GPU.
 pub trait Measurer {
     fn measure(&mut self, config: &CandidateConfig) -> Result<Metrics, MeasurementFailure>;
+
+    /// Fast short screening pass (smaller prompt/gen, aborts early if gen < 80% of `best_gen_tps`).
+    /// Defaults to `measure` so existing unit-test fake measurers work unchanged.
+    fn measure_screen(
+        &mut self,
+        config: &CandidateConfig,
+        _best_gen_tps: f64,
+    ) -> Result<Metrics, MeasurementFailure> {
+        self.measure(config)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -187,6 +198,37 @@ pub fn usable_vram_mib(hw: &HardwareInfo, vram_margin_mib: u64) -> u64 {
     hw.primary_gpu()
         .map(|g| g.free_vram_mib.saturating_sub(vram_margin_mib))
         .unwrap_or(0)
+}
+
+/// Conservative VRAM pre-fit check: skips candidates that obviously cannot fit in `usable_vram_mib`
+/// (without spawning `llama-server`), while letting borderline configs be tested on real hardware.
+pub fn will_candidate_fit_vram(
+    model_layers: u32,
+    per_layer_expert_mib: f64,
+    cfg: &CandidateConfig,
+    usable_vram_mib: u64,
+) -> Result<(), String> {
+    if usable_vram_mib == 0 {
+        return Ok(());
+    }
+    let cache_mib = cfg.moe_cache_mib.unwrap_or(0) as u64;
+    if cache_mib > usable_vram_mib {
+        return Err(format!(
+            "estimated VRAM overflow: --moe-cache-mib {cache_mib} exceeds usable VRAM {usable_vram_mib} MiB"
+        ));
+    }
+    if let Some(ncmoe) = cfg.n_cpu_moe {
+        let gpu_layers = model_layers.saturating_sub(ncmoe) as f64;
+        // Conservative lower bound on GPU expert + cache footprint (use 0.5x per_layer for pruned/lazy models)
+        let min_gpu_mib = gpu_layers * (per_layer_expert_mib * 0.5) + cache_mib as f64;
+        if min_gpu_mib > (usable_vram_mib as f64) * 1.15 {
+            return Err(format!(
+                "estimated VRAM overflow: ncmoe={ncmoe} + mcache={cache_mib} needs >= {:.0} MiB > usable {usable_vram_mib} MiB",
+                min_gpu_mib
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Estimate the per-layer MoE expert weight footprint (MiB) from the GGUF file size and layer count.
@@ -387,9 +429,11 @@ pub fn run_search<M: Measurer>(
         stop_reason: None,
         avg_trial_secs: 90,
         model_layers: model.block_count,
+        per_layer_expert_mib: estimate_per_layer_expert_mib(model),
         usable_vram_mib: usable_vram,
         total_ram_mib: hw.total_ram_mib,
         total_model_bytes,
+        best_screen_gen_tps: 0.0,
     };
 
     // Seeded hill-climb mode: always measure the user's seed first, explore neighbours around
@@ -722,45 +766,112 @@ fn run_seeded_hill_climb<M: Measurer>(
     }
     let seed_idx = 0usize;
 
-    // 2. Hill-climb around best-so-far
+    // 2. Coarse-to-fine fast screening around best-so-far
     if model.is_moe {
-        // 2a. +/-1 and +/-2 ncmoe around best-so-far
+        // 2a. Coarse pass: n-cpu-moe in steps of 4, moe-cache 1024/2048/3072, spec-type variants
         let seed_n = seed_cfg.n_cpu_moe.unwrap_or(0);
-        for delta in [1u32, 2] {
+        let mut coarse_candidates: Vec<(f64, CandidateConfig)> = vec![(
+            runner.trials[seed_idx].score.unwrap_or(0.0),
+            seed_cfg.clone(),
+        )];
+
+        // Coarse n_cpu_moe downward in steps of 4 (e.g. 48 -> 44 -> 40 -> 36)
+        for step_idx in 1u32..=3 {
             if runner.out_of_budget() || runner.elapsed() >= explore_cap {
                 break;
             }
-            let cand_n = (seed_n + delta).min(layers);
-            if cand_n == seed_n {
-                break;
-            }
-            let mut c = runner.best_config().unwrap_or_else(|| seed_cfg.clone());
-            c.n_cpu_moe = Some(cand_n);
-            let prev_best = runner.best_score;
-            let res = runner.try_candidate("hill-ncmoe-up", c, false);
-            if !res.succeeded() || res.score.unwrap_or(0.0) < prev_best * EARLY_STOP_RATIO {
-                break;
-            }
-        }
-        let down_deltas: &[u32] = if seed_n >= layers {
-            &[1, 2, 4, 6]
-        } else {
-            &[1, 2]
-        };
-        for &delta in down_deltas {
-            if runner.out_of_budget() || runner.elapsed() >= explore_cap {
-                break;
-            }
+            let delta = step_idx * 4;
             if seed_n < delta {
                 break;
             }
-            let cand_n = seed_n - delta;
-            let mut c = runner.best_config().unwrap_or_else(|| seed_cfg.clone());
-            c.n_cpu_moe = Some(cand_n);
-            let prev_best = runner.best_score;
-            let res = runner.try_candidate("hill-ncmoe-down", c, true);
-            if !res.succeeded() || res.score.unwrap_or(0.0) < prev_best * EARLY_STOP_RATIO {
+            let mut c = seed_cfg.clone();
+            c.n_cpu_moe = Some(seed_n - delta);
+            let res = runner.try_screen_candidate("coarse-ncmoe", c.clone(), true);
+            if res.succeeded() {
+                coarse_candidates.push((res.score.unwrap_or(0.0), c));
+            } else {
                 break;
+            }
+        }
+        // Coarse moe-cache 1024 / 2048 / 3072
+        for target_cache in [1024u32, 2048, 3072] {
+            if runner.out_of_budget() || runner.elapsed() >= explore_cap {
+                break;
+            }
+            let cur = runner.best_config().unwrap_or_else(|| seed_cfg.clone());
+            if cur.moe_cache_mib == Some(target_cache) {
+                continue;
+            }
+            let mut c = cur;
+            c.moe_cache_mib = Some(target_cache);
+            let res = runner.try_screen_candidate("coarse-mcache", c.clone(), true);
+            if res.succeeded() {
+                coarse_candidates.push((res.score.unwrap_or(0.0), c));
+            }
+        }
+        // Coarse spec-type (none / ngram-mod / draft-mtp / draft-mtp,ngram-mod)
+        for st in candidate_spec_types(model) {
+            if runner.out_of_budget() || runner.elapsed() >= explore_cap {
+                break;
+            }
+            let cur = runner.best_config().unwrap_or_else(|| seed_cfg.clone());
+            if cur.spec_type == st {
+                continue;
+            }
+            let mut c = cur;
+            c.spec_type = st;
+            let res = runner.try_screen_candidate("coarse-spec", c.clone(), false);
+            if res.succeeded() {
+                coarse_candidates.push((res.score.unwrap_or(0.0), c));
+            }
+        }
+
+        // Keep top 2 distinct coarse configs for fine refinement
+        coarse_candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut top2: Vec<CandidateConfig> = Vec::new();
+        for (_, cfg) in coarse_candidates {
+            if !top2.contains(&cfg) {
+                top2.push(cfg);
+            }
+            if top2.len() >= 2 {
+                break;
+            }
+        }
+
+        // 2b. Fine refinement around top 2 (+/-1 and +/-2 ncmoe)
+        for base_cfg in top2 {
+            let base_n = base_cfg.n_cpu_moe.unwrap_or(seed_n);
+            for delta in [1u32, 2] {
+                if runner.out_of_budget() || runner.elapsed() >= explore_cap {
+                    break;
+                }
+                let cand_n = (base_n + delta).min(layers);
+                if cand_n == base_n {
+                    break;
+                }
+                let mut c = base_cfg.clone();
+                c.n_cpu_moe = Some(cand_n);
+                let prev_best = runner.best_score;
+                let res = runner.try_screen_candidate("hill-ncmoe-up", c, false);
+                if !res.succeeded() || res.score.unwrap_or(0.0) < prev_best * EARLY_STOP_RATIO {
+                    break;
+                }
+            }
+            for delta in [1u32, 2] {
+                if runner.out_of_budget() || runner.elapsed() >= explore_cap {
+                    break;
+                }
+                if base_n < delta {
+                    break;
+                }
+                let cand_n = base_n - delta;
+                let mut c = base_cfg.clone();
+                c.n_cpu_moe = Some(cand_n);
+                let prev_best = runner.best_score;
+                let res = runner.try_screen_candidate("hill-ncmoe-down", c, true);
+                if !res.succeeded() || res.score.unwrap_or(0.0) < prev_best * EARLY_STOP_RATIO {
+                    break;
+                }
             }
         }
 
@@ -775,11 +886,11 @@ fn run_seeded_hill_climb<M: Measurer>(
                 };
                 c.cache_type_k = target_kv;
                 c.cache_type_v = target_kv;
-                runner.try_candidate("hill-kv-cache", c, true);
+                runner.try_screen_candidate("hill-kv-cache", c, true);
             }
         }
 
-        // 2b. Cache sizes 1536 / 1792 / 2048 / 2560 / 1024 within margin using VRAM-neutral layer trade
+        // 2c. Cache sizes 1536 / 1792 / 2048 / 2560 / 1024 within margin using VRAM-neutral layer trade
         let max_cache = ((usable_vram as f64) * 0.75) as u32;
         for target_cache in [1536u32, 1792, 2048, 2560, 1024] {
             if runner.out_of_budget() || runner.elapsed() >= explore_cap {
@@ -802,7 +913,7 @@ fn run_seeded_hill_climb<M: Measurer>(
                 let mut neutral = cur.clone();
                 neutral.n_cpu_moe = Some(neutral_n);
                 neutral.moe_cache_mib = Some(target_cache);
-                let res = runner.try_candidate("hill-cache-trade", neutral, true);
+                let res = runner.try_screen_candidate("hill-cache-trade", neutral, true);
 
                 if res.succeeded()
                     && neutral_n > cur_n
@@ -812,7 +923,7 @@ fn run_seeded_hill_climb<M: Measurer>(
                     let mut tighter = cur.clone();
                     tighter.n_cpu_moe = Some(neutral_n - 1);
                     tighter.moe_cache_mib = Some(target_cache);
-                    runner.try_candidate("hill-cache-tight", tighter, true);
+                    runner.try_screen_candidate("hill-cache-tight", tighter, true);
                 }
             } else {
                 // Decreasing cache frees VRAM: try VRAM-neutral downward ncmoe trade
@@ -821,12 +932,12 @@ fn run_seeded_hill_climb<M: Measurer>(
                 let mut traded = cur.clone();
                 traded.n_cpu_moe = Some(cur_n.saturating_sub(delta_down));
                 traded.moe_cache_mib = Some(target_cache);
-                runner.try_candidate("hill-cache-trade", traded, true);
+                runner.try_screen_candidate("hill-cache-trade", traded, true);
             }
         }
     }
 
-    // 2c. -ub 512 / 1024 / 2048 / 4096 around best-so-far
+    // 2d. -ub 512 / 1024 / 2048 / 4096 around best-so-far
     for ub in [512u32, 4096, 1024, 2048] {
         if runner.out_of_budget() || runner.elapsed() >= explore_cap {
             break;
@@ -837,11 +948,11 @@ fn run_seeded_hill_climb<M: Measurer>(
             }
             c.ubatch_size = ub;
             c.batch_size = c.batch_size.max(ub);
-            runner.try_candidate("hill-ubatch", c, true);
+            runner.try_screen_candidate("hill-ubatch", c, true);
         }
     }
 
-    // 2d. Speculative decoding variants on current best
+    // 2e. Speculative decoding variants on current best
     for st in candidate_spec_types(model) {
         if runner.out_of_budget() || runner.elapsed() >= explore_cap {
             break;
@@ -851,11 +962,11 @@ fn run_seeded_hill_climb<M: Measurer>(
                 continue;
             }
             c.spec_type = st;
-            runner.try_candidate("hill-spec", c, false);
+            runner.try_screen_candidate("hill-spec", c, false);
         }
     }
 
-    // 2e. GGML_OP_OFFLOAD_MIN_BATCH when experts are in RAM
+    // 2f. GGML_OP_OFFLOAD_MIN_BATCH when experts are in RAM
     if model.is_moe {
         let experts_in_ram = runner.best_config().and_then(|c| c.n_cpu_moe).unwrap_or(0) > 0;
         if experts_in_ram {
@@ -869,7 +980,7 @@ fn run_seeded_hill_climb<M: Measurer>(
                     }
                     let prev_best = runner.best_score;
                     c.op_offload_min_batch = Some(min_batch);
-                    let res = runner.try_candidate("hill-min-batch", c, false);
+                    let res = runner.try_screen_candidate("hill-min-batch", c, false);
                     if min_batch != 64
                         && (!res.succeeded()
                             || res.score.unwrap_or(0.0) < prev_best * EARLY_STOP_RATIO)
@@ -943,12 +1054,21 @@ fn run_seeded_hill_climb<M: Measurer>(
         verified_challenger_trial_index = Some(runner.trials[c_idx].trial_index);
 
         let mut c_runs: Vec<(f64, Metrics)> = Vec::new();
-        if let Some(m) = c_init_metrics {
-            c_runs.push((c_init_score, m));
+        let was_screen_only = c_init_metrics
+            .as_ref()
+            .map(|m| m.agent_append_ms.is_none())
+            .unwrap_or(false);
+        if !was_screen_only {
+            if let Some(m) = c_init_metrics {
+                c_runs.push((c_init_score, m));
+            }
         }
-        // Only spend extra repeat runs on the challenger if it actually beat the seed's initial run
-        if c_init_score > seed_initial_score && extra_needed > 0 {
-            for rep in 2..=repeats {
+        // Only spend extra repeat runs on the challenger if it beat the seed's initial run (or was screen-only)
+        let start_rep = if was_screen_only { 1 } else { 2 };
+        if (was_screen_only || c_init_score > seed_initial_score)
+            && (was_screen_only || extra_needed > 0)
+        {
+            for rep in start_rep..=repeats {
                 if runner.out_of_budget() {
                     break;
                 }
@@ -1087,9 +1207,11 @@ struct SearchState<'a, M: Measurer> {
     stop_reason: Option<String>,
     avg_trial_secs: u64,
     model_layers: u32,
+    per_layer_expert_mib: f64,
     usable_vram_mib: u64,
     total_ram_mib: u64,
     total_model_bytes: u64,
+    best_screen_gen_tps: f64,
 }
 
 impl<'a, M: Measurer> SearchState<'a, M> {
@@ -1189,14 +1311,32 @@ impl<'a, M: Measurer> SearchState<'a, M> {
         self.best_idx.and_then(|i| self.trials[i].metrics.as_ref())
     }
 
-    /// Measure `config` if it hasn't been tried yet.
-    /// When `check_perf_spill` is true, a sharp gen/PP cliff vs the current best is treated
-    /// as a silent VRAM spill (`FailureKind::VramSpill`) and rejected.
+    /// Measure `config` with full 8K+append workload if it hasn't been tried yet.
     fn try_candidate(
         &mut self,
         stage: &str,
         config: CandidateConfig,
         check_perf_spill: bool,
+    ) -> TrialOutcome {
+        self.try_candidate_inner(stage, config, check_perf_spill, false)
+    }
+
+    /// Fast short screening pass (smaller prompt/gen + 80% early abort) if not tried yet.
+    fn try_screen_candidate(
+        &mut self,
+        stage: &str,
+        config: CandidateConfig,
+        check_perf_spill: bool,
+    ) -> TrialOutcome {
+        self.try_candidate_inner(stage, config, check_perf_spill, true)
+    }
+
+    fn try_candidate_inner(
+        &mut self,
+        stage: &str,
+        config: CandidateConfig,
+        check_perf_spill: bool,
+        use_screen: bool,
     ) -> TrialOutcome {
         if self.seen.contains(&config) {
             if let Some(prev) = self.trials.iter().find(|t| t.config == config) {
@@ -1260,8 +1400,46 @@ impl<'a, M: Measurer> SearchState<'a, M> {
             }
         }
 
-        match self.measurer.measure(&config) {
+        // Pre-flight VRAM fit check before spawning llama-server
+        if let Err(msg) = will_candidate_fit_vram(
+            self.model_layers,
+            self.per_layer_expert_mib,
+            &config,
+            self.usable_vram_mib,
+        ) {
+            let failure = MeasurementFailure {
+                kind: FailureKind::VramMarginExceeded,
+                message: msg,
+                elapsed_secs: 0.0,
+            };
+            if self.opts.verbose {
+                eprintln!("  -> SKIPPED ({:?}): {}", failure.kind, failure.message);
+            }
+            self.trials.push(TrialResult {
+                trial_index,
+                stage: stage.to_string(),
+                config,
+                metrics: None,
+                score: None,
+                failure: Some(failure),
+            });
+            return TrialOutcome {
+                score: None,
+                ok: false,
+            };
+        }
+
+        let measure_res = if use_screen {
+            self.measurer
+                .measure_screen(&config, self.best_screen_gen_tps)
+        } else {
+            self.measurer.measure(&config)
+        };
+        match measure_res {
             Ok(metrics) => {
+                if metrics.gen_tps > self.best_screen_gen_tps {
+                    self.best_screen_gen_tps = metrics.gen_tps;
+                }
                 if metrics.elapsed_secs >= 10.0 {
                     self.avg_trial_secs = (metrics.elapsed_secs.ceil() as u64).max(30);
                 }
@@ -2221,5 +2399,26 @@ mod tests {
         assert_eq!(init.spec_type, SpecType::DraftMtpNgramMod);
         assert_eq!(init.moe_cache_mib, Some(2048));
         assert_eq!(init.n_cpu_moe, Some(38)); // 40 - 2
+    }
+
+    #[test]
+    fn vram_prefit_skips_obviously_oversized_configs() {
+        let mut cfg = CandidateConfig::from_seed_args(
+            "--n-cpu-moe 48 --moe-cache-mib 8192 --load-mode mmap -fa on -b 2048 -ub 512",
+            32768,
+            true,
+        )
+        .unwrap();
+        // 8192 MiB cache > 6778 MiB usable VRAM -> skipped without spawning
+        assert!(will_candidate_fit_vram(48, 700.0, &cfg, 6778).is_err());
+
+        // 2048 MiB cache with ncmoe=46 (2 GPU layers * 350 MiB + 2048 = 2748 <= 6778*1.15) -> allowed
+        cfg.n_cpu_moe = Some(46);
+        cfg.moe_cache_mib = Some(2048);
+        assert!(will_candidate_fit_vram(48, 700.0, &cfg, 6778).is_ok());
+
+        // ncmoe=10 (38 GPU layers * 350 MiB = 13300 + 2048 = 15348 > 7794) -> skipped
+        cfg.n_cpu_moe = Some(10);
+        assert!(will_candidate_fit_vram(48, 700.0, &cfg, 6778).is_err());
     }
 }
