@@ -775,26 +775,9 @@ fn run_seeded_hill_climb<M: Measurer>(
             seed_cfg.clone(),
         )];
 
-        // Coarse n_cpu_moe downward in steps of 4 (e.g. 48 -> 44 -> 40 -> 36)
-        for step_idx in 1u32..=3 {
-            if runner.out_of_budget() || runner.elapsed() >= explore_cap {
-                break;
-            }
-            let delta = step_idx * 4;
-            if seed_n < delta {
-                break;
-            }
-            let mut c = seed_cfg.clone();
-            c.n_cpu_moe = Some(seed_n - delta);
-            let res = runner.try_screen_candidate("coarse-ncmoe", c.clone(), true);
-            if res.succeeded() {
-                coarse_candidates.push((res.score.unwrap_or(0.0), c));
-            } else {
-                break;
-            }
-        }
-        // Coarse moe-cache 1024 / 2048 / 3072
-        for target_cache in [1024u32, 2048, 3072] {
+        // Coarse moe-cache 0 / 1024 / 2048 / 3072 first so dropping a thrashing cache frees VRAM
+        // before stepping n-cpu-moe down in steps of 4.
+        for target_cache in [0u32, 1024, 2048, 3072] {
             if runner.out_of_budget() || runner.elapsed() >= explore_cap {
                 break;
             }
@@ -807,6 +790,26 @@ fn run_seeded_hill_climb<M: Measurer>(
             let res = runner.try_screen_candidate("coarse-mcache", c.clone(), true);
             if res.succeeded() {
                 coarse_candidates.push((res.score.unwrap_or(0.0), c));
+            }
+        }
+        // Coarse n_cpu_moe downward in steps of 4 from current best (e.g. 46 -> 42 -> 38 -> 34)
+        let ncmoe_base = runner.best_config().unwrap_or_else(|| seed_cfg.clone());
+        let ncmoe_start = ncmoe_base.n_cpu_moe.unwrap_or(seed_n);
+        for step_idx in 1u32..=4 {
+            if runner.out_of_budget() || runner.elapsed() >= explore_cap {
+                break;
+            }
+            let delta = step_idx * 4;
+            if ncmoe_start < delta {
+                break;
+            }
+            let mut c = ncmoe_base.clone();
+            c.n_cpu_moe = Some(ncmoe_start - delta);
+            let res = runner.try_screen_candidate("coarse-ncmoe", c.clone(), true);
+            if res.succeeded() {
+                coarse_candidates.push((res.score.unwrap_or(0.0), c));
+            } else {
+                break;
             }
         }
         // Coarse spec-type (none / ngram-mod / draft-mtp / draft-mtp,ngram-mod)
