@@ -1,6 +1,42 @@
 # llama-autotune
 
-A standalone Rust CLI that automatically finds the fastest `llama.cpp` runtime flags for a GGUF model on your own hardware, then prints a ready-to-paste `llama-server` command and saves the profile locally.
+**Finds the fastest llama.cpp settings for your model on your own graphics card, by measuring them.**
+
+[![tests](https://github.com/nri99/llama-autotune/actions/workflows/tests.yml/badge.svg)](https://github.com/nri99/llama-autotune/actions/workflows/tests.yml)
+[![release](https://img.shields.io/github/v/release/nri99/llama-autotune)](https://github.com/nri99/llama-autotune/releases/latest)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+Point it at `llama-server` and a GGUF file. It tries the settings that matter, keeps the winner and prints a command
+you can paste:
+
+```powershell
+llama-autotune tune --server .\llama-server.exe --model D:\models\my-model.gguf
+```
+
+**Download:** [Windows or Linux, one file, nothing to install](https://github.com/nri99/llama-autotune/releases/latest).
+
+## Why measure?
+
+Because one card can need different settings for every model. These are the winners it found on one PC (Radeon RX 6650 XT
+8 GB, 32 GB RAM, Vulkan, 32K context, December 2026):
+
+| Model | Winning settings | Writing speed | Reading speed |
+|---|---|---|---|
+| Qwen3.5-9B, IQ4_XS | `-ngl 999 -fa on -ctk q8_0 -ctv q8_0 -b 4096 -ub 1024 --load-mode none` | 41.9 tok/s | 322 tok/s |
+| Qwen3.6-35B-A3B, IQ3_S (MoE) | `--n-cpu-moe 36 --moe-cache-mib 2560 -fa on --spec-type ngram-mod -b 4096 -ub 2048 --load-mode none` | 25.4 tok/s | 265 tok/s |
+| Qwen3.8 Flash Next, IQ1_S (large MoE, read from disk) | `--n-cpu-moe 46 -fa on -b 4096 -ub 1024 --load-mode mmap`, with `GGML_OP_OFFLOAD_MIN_BATCH=64` | 5.8 tok/s | 29 tok/s |
+
+One winner uses a smaller KV cache (`q8_0`) and two don't. One MoE winner uses the expert cache and the other doesn't.
+These numbers show the winners only. They aren't a before-and-after comparison with llama.cpp's defaults.
+
+**How is this different from `--fit`?** llama.cpp's own `--fit` picks values that *fit* in memory, without running the
+model. This runs each candidate and keeps the one that's *fastest*, for the kind of work you choose: `agent`, `chat`
+or `bulk`.
+
+**It's careful with your PC.** It checks free memory before each try, keeps 1 GB of graphics memory and 4 GB of RAM
+free by default, only stops the servers it started, and runs only when you start it.
+
+More on what each setting does: [Fastest llama.cpp settings for an 8 GB graphics card](https://nri99.github.io/fastest-llama-cpp-settings/).
 
 ## Features
 
@@ -19,11 +55,18 @@ A standalone Rust CLI that automatically finds the fastest `llama.cpp` runtime f
 
 ## Installation
 
-Requires Rust 1.75+ (`cargo`).
+**Download (easiest):** get the Windows `.zip` or Linux `.tar.gz` from the
+[latest release](https://github.com/nri99/llama-autotune/releases/latest) and unpack it. Each release lists SHA-256
+checksums. The Windows program isn't code-signed, so SmartScreen may warn you the first time.
+
+**From source** (Rust 1.75 or newer):
 
 ```bash
-cargo install --path .
+cargo install --git https://github.com/nri99/llama-autotune
 ```
+
+You also need a recent [llama.cpp build](https://github.com/ggml-org/llama.cpp/releases), one whose `llama-server --help`
+lists `--load-mode`.
 
 ## Usage
 
